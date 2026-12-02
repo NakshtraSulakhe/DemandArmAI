@@ -263,7 +263,7 @@ export default function QueueView({
             QA Audit & Transcript Queue
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            The running pipeline starts only leads whose CRM status is Pending QA.
+            Automated pipeline processes today&apos;s leads only (UTC {qualitySummary.utcDay || 'today'}). Backdated leads stay visible for manual review or on-demand processing.
           </p>
         </div>
 

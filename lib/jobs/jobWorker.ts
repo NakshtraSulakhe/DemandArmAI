@@ -1,4 +1,4 @@
-import { dbStore, isAllowedQueueQaStatus } from '../db/store';
+import { currentUtcDay, dbStore, isAllowedQueueQaStatus, isLeadFromToday } from '../db/store';
 import { speechService } from '../stt/speechService';
 import { geminiService } from '../ai/geminiService';
 import { transcriptVerifier } from '../ai/transcriptVerifier';
@@ -34,14 +34,34 @@ export class JobWorker {
       const concurrency = Math.min(8, Math.max(1, settings.maxConcurrency || 1));
       const batchSize = maxBatch ?? Math.max(concurrency * 2, 6);
       const inFlight = new Set(['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING']);
+
+      // Ensure any eligible leads created TODAY (UTC) that don't yet have a ProcessingJob are materialized
+      const existingJobLeadRefs = new Set(dbStore.getJobs().map((j) => j.leadRef));
+      for (const lead of dbStore.getLeads()) {
+        if (existingJobLeadRefs.has(lead.leadRef)) continue;
+        if (dbStore.isQueueEligible(lead, undefined)) {
+          dbStore.materializeJobForLead(`stored_${lead.id}`);
+          existingJobLeadRefs.add(lead.leadRef);
+        }
+      }
+
+      // Automated pipeline STRICTLY processes today's leads only (UTC day), never backdated leads
       const pendingJobs = dbStore
         .getJobs()
         .filter((j) => {
           if (inFlight.has(j.status)) return true;
           if (j.status !== 'PENDING') return false;
-          return isAllowedQueueQaStatus(j.lead);
+          if (!j.lead) return false;
+          const hasRecording = !!(j.lead.recordingUrl || (j.lead.recordings && j.lead.recordings.length > 0));
+          return hasRecording && isAllowedQueueQaStatus(j.lead) && isLeadFromToday(j.lead);
         })
         .slice(0, batchSize);
+
+      if (pendingJobs.length > 0) {
+        console.log(
+          `[Pipeline] Processing ${pendingJobs.length} lead(s) for UTC day ${currentUtcDay()} (backdated leads excluded).`
+        );
+      }
 
       let cursor = 0;
       const runWorker = async () => {

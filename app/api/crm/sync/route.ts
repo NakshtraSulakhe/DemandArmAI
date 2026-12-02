@@ -19,10 +19,10 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const user = await getSessionUser(req);
-    if (!user || user.role !== 'ADMIN') {
+    if (!user) {
       return NextResponse.json(
-        { success: false, error: 'Access denied: Only administrators can trigger manual CRM sync.' },
-        { status: 403 }
+        { success: false, error: 'Sign in required to trigger CRM sync.' },
+        { status: 401 }
       );
     }
 

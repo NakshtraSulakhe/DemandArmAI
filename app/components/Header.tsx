@@ -109,16 +109,14 @@ export default function Header({
           </button>
         )}
 
-        {/* Sync CRM button: Admin only */}
-        {isAdmin && (
-          <div className="flex flex-col items-end">
-            <button onClick={onSyncCrm} disabled={isSyncing} className="btn-secondary" title="Synchronize leads from the CRM">
-              <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin text-sky-300' : ''}`} />
-              <span className="hidden md:inline">{isSyncing ? 'Syncing' : 'Sync CRM'}</span>
-            </button>
-            <span className="mt-0.5 hidden text-[10px] text-slate-500 lg:block">{relativeSync(lastSyncedAt, now)}</span>
-          </div>
-        )}
+        {/* Sync CRM button: Available to all signed-in users */}
+        <div className="flex flex-col items-end">
+          <button onClick={onSyncCrm} disabled={isSyncing} className="btn-secondary" title="Synchronize leads from the CRM">
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin text-sky-300' : ''}`} />
+            <span className="hidden md:inline">{isSyncing ? 'Syncing' : 'Sync CRM'}</span>
+          </button>
+          <span className="mt-0.5 hidden text-[10px] text-slate-500 lg:block">{relativeSync(lastSyncedAt, now)}</span>
+        </div>
 
         {/* Start / Run Pipeline button: Admin only. Completely removed for users! */}
         {isAdmin && (

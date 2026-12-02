@@ -107,18 +107,19 @@ function effectiveQaLabel(job: { manualOverrideStatus?: string; qaStatus?: strin
   return job.manualOverrideStatus || job.qaStatus || job.lead?.qaStatusCrm || '';
 }
 
-function asUtcDate(value: string): Date {
-  const trimmed = value.trim();
+function asUtcDate(value: string | Date): Date {
+  if (value instanceof Date) return value;
+  const trimmed = String(value).trim();
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed)) {
     return new Date(`${trimmed.replace(' ', 'T')}Z`);
   }
   return new Date(trimmed);
 }
 
-export function utcDateKey(value: string | undefined): string {
+export function utcDateKey(value: string | Date | undefined): string {
   if (!value) return '';
   const date = asUtcDate(value);
-  if (Number.isNaN(date.getTime())) return value.slice(0, 10);
+  if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
   return date.toISOString().slice(0, 10);
 }
 
@@ -129,15 +130,26 @@ export function currentUtcDay(): string {
 export function getLeadTrueDate(lead: any): string {
   if (!lead) return '';
   const raw = lead.rawLeadData || {};
-  return (
+  const candidate =
     raw.created_at_utc ||
     raw.created_at ||
     raw.lead_date ||
     raw.call_date ||
     lead.createdAt ||
     lead.syncedAt ||
-    ''
-  );
+    '';
+  return candidate instanceof Date ? candidate.toISOString() : String(candidate || '');
+}
+
+/**
+ * Returns true if the lead's CRM created date matches the current UTC day.
+ * Used by the automated pipeline so backdated leads are never auto-processed.
+ */
+export function isLeadFromToday(lead?: any): boolean {
+  if (!lead) return false;
+  const trueDate = getLeadTrueDate(lead);
+  if (!trueDate) return false;
+  return utcDateKey(trueDate) === currentUtcDay();
 }
 
 export function matchesDateRange(
@@ -1505,11 +1517,12 @@ export class LocalDbStore {
   public isQueueEligible(lead: CrmLeadItem, job?: ProcessingJobItem): boolean {
     if (this.isLeadDismissed(lead.leadRef)) return false;
     const hasAllowedStatus = isAllowedQueueQaStatus(lead);
+    const isToday = isLeadFromToday(lead);
     const hasRecording = !!(lead.recordingUrl || (lead.recordings && lead.recordings.length > 0));
     const isCompleted = job?.status === 'COMPLETED' || !!job?.editedTranscript;
     const isActiveOrQueued = job && ['PENDING', 'QUEUED', 'AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING'].includes(job.status);
 
-    return hasAllowedStatus && hasRecording && !isCompleted && !isActiveOrQueued;
+    return hasAllowedStatus && isToday && hasRecording && !isCompleted && !isActiveOrQueued;
   }
 
   public getLeadByRef(leadRef: string): CrmLeadItem | undefined {

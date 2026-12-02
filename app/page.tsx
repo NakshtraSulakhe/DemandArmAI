@@ -499,10 +499,6 @@ export default function Home() {
 
   // Sync CRM Leads Action
   const handleSyncCrm = async () => {
-    if (currentUser?.role !== 'ADMIN') {
-      notify('warning', 'Access restricted: Only administrators can trigger manual CRM sync.');
-      return;
-    }
     setIsSyncing(true);
     try {
       const res = await fetch('/api/crm/sync', { method: 'POST' });
