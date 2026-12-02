@@ -366,8 +366,9 @@ export default function AnalyticsView({ clients, campaigns }: AnalyticsViewProps
 
           <div className="h-48 flex items-end justify-between gap-3 pt-6 px-2 border-b border-slate-800/80">
             {analytics.rawVsEdited.map((item, idx) => {
-              const maxVal = Math.max(...analytics.rawVsEdited.map((i) => i.raw || 1), 5);
-              const heightPercent = Math.round((item.raw / maxVal) * 100);
+              const maxVal = Math.max(...analytics.rawVsEdited.map((i) => Math.max(i.raw || 0, i.edited || 0, 1)), 5);
+              const rawHeight = Math.round(((item.raw || 0) / maxVal) * 100);
+              const editedHeight = Math.round(((item.edited || 0) / maxVal) * 100);
 
               return (
                 <div key={idx} className="flex-1 flex flex-col items-center gap-2 group relative">
@@ -376,11 +377,19 @@ export default function AnalyticsView({ clients, campaigns }: AnalyticsViewProps
                     {item.date}: {item.raw} Raw, {item.edited} Edited
                   </div>
 
-                  <div className="w-full max-w-[28px] bg-slate-800/80 rounded-t flex flex-col justify-end overflow-hidden h-36">
-                    <div
-                      style={{ height: `${heightPercent}%` }}
-                      className="w-full bg-gradient-to-t from-blue-600 to-indigo-500 rounded-t transition-all"
-                    />
+                  <div className="w-full max-w-[34px] flex items-end justify-center gap-1 h-36">
+                    <div className="w-1/2 bg-slate-800/80 rounded-t flex flex-col justify-end overflow-hidden h-full">
+                      <div
+                        style={{ height: `${rawHeight}%` }}
+                        className="w-full bg-blue-500 rounded-t transition-all"
+                      />
+                    </div>
+                    <div className="w-1/2 bg-slate-800/80 rounded-t flex flex-col justify-end overflow-hidden h-full">
+                      <div
+                        style={{ height: `${editedHeight}%` }}
+                        className="w-full bg-indigo-400 rounded-t transition-all"
+                      />
+                    </div>
                   </div>
                   <span className="text-[10px] text-slate-400 font-mono">{item.date.slice(5)}</span>
                 </div>

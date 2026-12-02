@@ -1,8 +1,7 @@
-import { dbStore, isPendingCrmQa } from '../db/store';
+import { dbStore, isAllowedQueueQaStatus } from '../db/store';
 import { speechService } from '../stt/speechService';
 import { geminiService } from '../ai/geminiService';
 import { transcriptVerifier } from '../ai/transcriptVerifier';
-import { qaEngine } from '../qa/qaEngine';
 import { pushQaResultToCrm } from '../crm/crmWriteback';
 import { ProcessingJobItem } from '../types';
 
@@ -34,13 +33,13 @@ export class JobWorker {
       const settings = dbStore.getSettings();
       const concurrency = Math.min(8, Math.max(1, settings.maxConcurrency || 1));
       const batchSize = maxBatch ?? Math.max(concurrency * 2, 6);
-      const inFlight = new Set(['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING', 'QA_EVALUATING']);
+      const inFlight = new Set(['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING']);
       const pendingJobs = dbStore
         .getJobs()
         .filter((j) => {
           if (inFlight.has(j.status)) return true;
           if (j.status !== 'PENDING') return false;
-          return isPendingCrmQa(j.lead);
+          return isAllowedQueueQaStatus(j.lead);
         })
         .slice(0, batchSize);
 
@@ -93,28 +92,11 @@ export class JobWorker {
 
   /**
    * Executes a single job through the step-by-step state machine:
-   * PENDING -> AUDIO_RETRIEVED -> TRANSCRIBING -> AI_EDITING -> QA_EVALUATING -> COMPLETED
+   * PENDING -> AUDIO_RETRIEVED -> TRANSCRIBING -> AI_EDITING -> AI_VERIFYING -> COMPLETED
    * Intermediate results are preserved on state transition so retries skip finished steps!
    */
   public async processSingleJob(jobId: string): Promise<ProcessingJobItem> {
-    let job = dbStore.getJobById(jobId);
-    if (!job && jobId.startsWith('stored_')) {
-      const leadId = jobId.slice('stored_'.length);
-      const lead = dbStore.getLeads().find((l) => l.id === leadId || l.leadRef === leadId);
-      if (lead) {
-        job = {
-          id: `job_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          leadId: lead.id,
-          leadRef: lead.leadRef,
-          status: 'PENDING',
-          attempts: 0,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          lead,
-        };
-        dbStore.saveJob(job);
-      }
-    }
+    let job = (await dbStore.ensureJobLoaded(jobId)) || dbStore.materializeJobForLead(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
     }
@@ -263,34 +245,6 @@ export class JobWorker {
           );
         }
 
-        job.status = 'QA_EVALUATING';
-        dbStore.saveJob(job);
-      }
-
-      if (!settings.autoQaEvaluation && !job.qaResultJson) {
-        job.status = 'COMPLETED';
-        job.stepError = undefined;
-        job.processingDurationMs = Date.now() - startedAt;
-        dbStore.saveJob(job);
-        dbStore.addAuditLog(job.id, 'QA_SKIPPED', 'Automatic QA is off in Settings. Turn it on and retry to score this lead.');
-        return job;
-      }
-
-      if (job.status === 'QA_EVALUATING' || !job.qaResultJson) {
-        dbStore.addAuditLog(job.id, 'STEP_QA_EVALUATING', 'Scoring the call against the client qualification criteria.');
-
-        const qaResult = await qaEngine.evaluateLead(
-          client,
-          campaign,
-          lead,
-          job.rawTranscript!,
-          job.verifiedTranscript || job.editedTranscript!
-        );
-
-        job.qaResultJson = qaResult;
-        job.qaStatus = qaResult.qualificationStatus;
-        job.promptTokens = (job.promptTokens || 0) + Number(qaResult.metadata?.promptTokens || 0);
-        job.completionTokens = (job.completionTokens || 0) + Number(qaResult.metadata?.completionTokens || 0);
         job.audioDurationSeconds = job.audioDurationSeconds || job.rawTranscript?.durationSeconds || 0;
         job.processingDurationMs = Date.now() - startedAt;
         job.status = 'COMPLETED';
@@ -300,9 +254,15 @@ export class JobWorker {
         dbStore.addAuditLog(
           job.id,
           'JOB_COMPLETED',
-          `Finished. Result: ${qaResult.qualificationStatus} (${qaResult.overallScore}%).`
+          'Finished transcript editing and CRM verification.'
         );
         await pushQaResultToCrm(job, lead);
+      } else if (job.status !== 'COMPLETED') {
+        job.audioDurationSeconds = job.audioDurationSeconds || job.rawTranscript?.durationSeconds || 0;
+        job.processingDurationMs = Date.now() - startedAt;
+        job.status = 'COMPLETED';
+        job.stepError = undefined;
+        dbStore.saveJob(job);
       }
     } catch (err: any) {
       const stepError = err.message || 'Pipeline execution failed during processing step.';
@@ -320,7 +280,7 @@ export class JobWorker {
    * Resets job state to allow clean retry, preserving finished intermediate steps where possible.
    */
   public async retryJob(jobId: string): Promise<ProcessingJobItem> {
-    const job = dbStore.getJobById(jobId);
+    const job = (await dbStore.ensureJobLoaded(jobId)) || dbStore.materializeJobForLead(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
     }
@@ -336,9 +296,7 @@ export class JobWorker {
     } else if (!job.verifiedTranscript) {
       job.status = 'AI_VERIFYING';
     } else {
-      job.status = 'QA_EVALUATING';
-      job.qaResultJson = undefined;
-      job.qaStatus = undefined;
+      job.status = 'AI_EDITING';
     }
 
     job.stepError = undefined;
@@ -352,7 +310,7 @@ export class JobWorker {
    * Runs the full pipeline again from the recording, including transcription.
    */
   public async restartJob(jobId: string): Promise<ProcessingJobItem> {
-    const job = dbStore.getJobById(jobId);
+    const job = (await dbStore.ensureJobLoaded(jobId)) || dbStore.materializeJobForLead(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
     }
@@ -373,7 +331,7 @@ export class JobWorker {
    * Moves a waiting or failed lead out of the pipeline without calling a provider.
    */
   public async skipJob(jobId: string): Promise<ProcessingJobItem> {
-    const job = dbStore.getJobById(jobId);
+    const job = (await dbStore.ensureJobLoaded(jobId)) || dbStore.materializeJobForLead(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
     }
@@ -382,7 +340,7 @@ export class JobWorker {
       throw new Error('A finished lead stays in Completed History.');
     }
 
-    if (['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING', 'QA_EVALUATING'].includes(job.status)) {
+    if (['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING'].includes(job.status)) {
       throw new Error('This lead is already running. Wait until it finishes before skipping it.');
     }
 
@@ -397,7 +355,7 @@ export class JobWorker {
    * Puts a skipped lead back in the queue at the first step that still needs work.
    */
   public async restoreSkippedJob(jobId: string): Promise<ProcessingJobItem> {
-    const job = dbStore.getJobById(jobId);
+    const job = await dbStore.ensureJobLoaded(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
     }
@@ -412,8 +370,6 @@ export class JobWorker {
       job.status = 'AI_EDITING';
     } else if (!job.verifiedTranscript) {
       job.status = 'AI_VERIFYING';
-    } else if (!job.qaResultJson) {
-      job.status = 'QA_EVALUATING';
     } else {
       job.status = 'PENDING';
     }

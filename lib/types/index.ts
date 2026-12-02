@@ -16,7 +16,7 @@ export interface ClientConfig {
   name: string;
   code: string;
   globalPrompt: string;
-  qualificationCriteria: string;
+  qualificationCriteria?: string;
   isActive: boolean;
   autoSyncEnabled?: boolean;
   autoProcessingEnabled?: boolean;
@@ -106,13 +106,6 @@ export interface QaChecklistItem {
   notes?: string;
 }
 
-export interface AgentCoaching {
-  summary: string;
-  avoid: string[];
-  sayInstead: string[];
-  improve: string[];
-}
-
 export interface QaResultData {
   qualificationStatus: 'QUALIFIED' | 'NEEDS_REVIEW' | 'REJECTED';
   overallScore: number; // 0 - 100
@@ -120,7 +113,6 @@ export interface QaResultData {
   supportingEvidence: string[];
   missingRequirements: string[];
   reviewReasons: string[];
-  agentCoaching?: AgentCoaching;
   evaluatedAt: string;
   metadata: Record<string, any>;
 }
@@ -138,6 +130,9 @@ export interface VerificationResultData {
   status: 'VERIFIED_MATCH' | 'VERIFIED_WITH_CORRECTIONS' | 'UNVERIFIED_NOT_MENTIONED' | 'ASSET_MISMATCH';
   hasCorrections: boolean;
   hasAssetMismatch?: boolean;
+  manuallyEdited?: boolean;
+  manuallyEditedBy?: string;
+  manuallyEditedAt?: string;
   corrections: VerificationCorrection[];
   verifiedAt: string;
   detectedLeadDetails?: {

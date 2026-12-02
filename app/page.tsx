@@ -268,6 +268,14 @@ export default function Home() {
         if (data.pagination) {
           setPaginationInfo(data.pagination);
         }
+
+        setSelectedJob((prevSelected) => {
+          if (!prevSelected) return null;
+          const updated = data.jobs.find(
+            (j: ProcessingJobItem) => j.id === prevSelected.id || (j.leadRef && j.leadRef === prevSelected.leadRef)
+          );
+          return updated || prevSelected;
+        });
       }
     } catch (err) {
       console.error('Error fetching queue data:', err);
@@ -560,8 +568,7 @@ export default function Home() {
       notify('warning', job.stepError || 'This lead did not finish.');
       return;
     }
-    const summary = job.qaResultJson?.agentCoaching?.summary;
-    notify('success', summary || 'This call is scored. Open the lead to read the agent coaching.');
+    notify('success', `Lead ${job.leadRef} processed successfully.`);
   };
 
   // Retry Single Job
@@ -570,6 +577,9 @@ export default function Home() {
       const res = await fetch(`/api/jobs/${jobId}/retry`, { method: 'POST' });
       const data = await res.json();
       if (data.success) {
+        if (data.job) {
+          setSelectedJob((prev) => (prev && prev.id === data.job.id ? data.job : prev));
+        }
         await fetchJobs();
         await updateQueueBadge();
       } else {
@@ -580,7 +590,27 @@ export default function Home() {
     }
   };
 
-  // Save Manual Transcript Edit
+  // Re-run AI Edit (reprocess from existing raw transcript)
+  const handleReprocessJob = async (jobId: string) => {
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/reprocess`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success && data.job) {
+        setSelectedJob((prev) =>
+          prev && (prev.id === data.job.id || prev.leadRef === data.job.leadRef) ? data.job : prev
+        );
+        notify('success', data.message || 'AI edit regenerated with latest prompt.');
+        await fetchJobs();
+        await updateQueueBadge();
+      } else {
+        notify('warning', data.error || 'Re-run AI edit failed.');
+      }
+    } catch (err: any) {
+      notify('warning', `Re-run AI edit failed: ${err.message}`);
+    }
+  };
+
+  // Save Manual Transcript Edit (syncs both editedTranscript and verifiedTranscript)
   const handleSaveManualEdit = async (jobId: string, editedTranscript: string, reviewedBy: string) => {
     try {
       const res = await fetch(`/api/jobs/${jobId}`, {
@@ -590,7 +620,12 @@ export default function Home() {
       });
       const data = await res.json();
       if (data.success) {
-        notify('success', 'Transcript saved.');
+        if (data.job) {
+          setSelectedJob((prev) =>
+            prev && (prev.id === data.job.id || prev.leadRef === data.job.leadRef) ? data.job : prev
+          );
+        }
+        notify('success', 'Manual edit saved and synced to Verified Transcript.');
         await fetchJobs();
       } else {
         notify('warning', data.error || 'Could not save the transcript.');
@@ -619,6 +654,11 @@ export default function Home() {
       });
       const data = await res.json();
       if (data.success) {
+        if (data.job) {
+          setSelectedJob((prev) =>
+            prev && (prev.id === data.job.id || prev.leadRef === data.job.leadRef) ? data.job : prev
+          );
+        }
         notify('success', `Saved ${manualOverrideStatus.replace(/_/g, ' ')} by ${reviewedBy}.`);
         await fetchJobs();
       } else {
@@ -626,6 +666,20 @@ export default function Home() {
       }
     } catch (err: any) {
       notify('warning', `Could not save the decision: ${err.message}`);
+    }
+  };
+
+  const selectedJobIndex = selectedJob
+    ? jobs.findIndex((j) => j.id === selectedJob.id || (j.leadRef && j.leadRef === selectedJob.leadRef))
+    : -1;
+  const hasPrevLead = selectedJobIndex > 0;
+  const hasNextLead = selectedJobIndex >= 0 && selectedJobIndex < jobs.length - 1;
+
+  const handleNavigateLead = (direction: 'prev' | 'next') => {
+    if (selectedJobIndex < 0) return;
+    const nextIndex = direction === 'prev' ? selectedJobIndex - 1 : selectedJobIndex + 1;
+    if (nextIndex >= 0 && nextIndex < jobs.length) {
+      setSelectedJob(jobs[nextIndex]);
     }
   };
 
@@ -742,8 +796,13 @@ export default function Home() {
               onRetryJob={handleRetryJob}
               onJobFinished={handleJobFinished}
               onActionError={(message) => notify('warning', message)}
+              onNotify={notify}
               onDeleted={() => {
                 void fetchJobs();
+              }}
+              onBulkReprocessed={() => {
+                void fetchJobs();
+                void updateQueueBadge();
               }}
               isProcessingPaused={isProcessingPaused}
               onTogglePause={handleTogglePause}
@@ -797,8 +856,13 @@ export default function Home() {
               onRetryJob={handleRetryJob}
               onJobFinished={handleJobFinished}
               onActionError={(message) => notify('warning', message)}
+              onNotify={notify}
               onMoved={handleQueueMove}
               onDeleted={() => {
+                void fetchJobs();
+                void updateQueueBadge();
+              }}
+              onBulkReprocessed={() => {
                 void fetchJobs();
                 void updateQueueBadge();
               }}
@@ -857,6 +921,10 @@ export default function Home() {
           job={selectedJob}
           onClose={() => setSelectedJob(null)}
           onRetryJob={handleRetryJob}
+          onReprocessJob={handleReprocessJob}
+          onNavigateLead={handleNavigateLead}
+          hasPrev={hasPrevLead}
+          hasNext={hasNextLead}
           reviewerName={reviewerName}
           onReviewerNameChange={(name) => {
             setReviewerName(name);

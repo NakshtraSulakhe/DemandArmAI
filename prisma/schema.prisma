@@ -14,7 +14,7 @@ model Client {
   name                  String
   code                  String     @unique
   globalPrompt          String     @db.Text
-  qualificationCriteria String     @db.Text
+  qualificationCriteria String     @default("") @db.Text
   isActive              Boolean    @default(true)
   createdAt             DateTime   @default(now())
   updatedAt             DateTime   @updatedAt
@@ -29,7 +29,7 @@ model Campaign {
   assetTitle                    String
   valueProps                    String   @db.Text
   additionalEditingInstructions String   @db.Text
-  qualificationRulesOverride   String?  @db.Text
+  qualificationRulesOverride    String?  @db.Text
   isActive                      Boolean  @default(true)
   createdAt                     DateTime @default(now())
   updatedAt                     DateTime @updatedAt
@@ -41,7 +41,7 @@ model ClientPromptVersion {
   clientCode            String
   version               Int
   promptText            String   @db.Text
-  qualificationCriteria String   @db.Text
+  qualificationCriteria String   @default("") @db.Text
   createdBy             String   @default("System Admin")
   createdAt             DateTime @default(now())
 }
@@ -154,7 +154,7 @@ model SystemSettings {
   maxConcurrency          Int      @default(3)
   autoSyncInterval        Int      @default(15)
   autoGenerateTranscripts Boolean  @default(true)
-  autoQaEvaluation        Boolean  @default(true)
+  autoQaEvaluation        Boolean  @default(false)
   audioRetentionDays      Int      @default(90)
   sttCostPerMinute        Float    @default(0.016)
   geminiInputCostPer1M    Float    @default(0.075)

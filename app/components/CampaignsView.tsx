@@ -1,8 +1,9 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Plus, Layers, Shield, Edit, Trash2, Tag, FileText, CheckSquare, Minimize2, Maximize2 } from 'lucide-react';
+import { Plus, Layers, Shield, Edit, Trash2, Tag, Minimize2, Maximize2, Copy, Eye } from 'lucide-react';
 import { ClientConfig, CampaignConfig } from '../../lib/types';
+import { PromptBuilder } from '../../lib/ai/promptBuilder';
 import { usePopup } from './ui/Popup';
 
 interface CampaignsViewProps {
@@ -21,7 +22,6 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
   const [assetTitle, setAssetTitle] = useState('');
   const [valuePropsText, setValuePropsText] = useState('');
   const [additionalEditingInstructions, setAdditionalEditingInstructions] = useState('');
-  const [qualificationRulesOverride, setQualificationRulesOverride] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [panelSize, setPanelSize] = useState<'minimized' | 'normal' | 'maximized'>('normal');
@@ -53,7 +53,6 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
     setAssetTitle('');
     setValuePropsText('• Automated Zero-Trust Architecture\n• 99.999% SLA Failover\n• SOC2 & ISO27001 Certified');
     setAdditionalEditingInstructions('Capitalize key solution terms and technical acronyms correctly.');
-    setQualificationRulesOverride('Prospect must manage active enterprise cloud or infrastructure workloads.');
     setIsActive(true);
     setIsModalOpen(true);
   };
@@ -66,8 +65,19 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
     setAssetTitle(cmp.assetTitle);
     setValuePropsText(cmp.valueProps.map((vp) => `• ${vp}`).join('\n'));
     setAdditionalEditingInstructions(cmp.additionalEditingInstructions);
-    setQualificationRulesOverride(cmp.qualificationRulesOverride || '');
     setIsActive(cmp.isActive);
+    setIsModalOpen(true);
+  };
+
+  const handleOpenClone = (cmp: CampaignConfig) => {
+    setEditingCampaign(null);
+    setName(`${cmp.name} (Copy)`);
+    setCode(`${cmp.code}_COPY`);
+    setClientCode(cmp.clientCode);
+    setAssetTitle(cmp.assetTitle);
+    setValuePropsText(cmp.valueProps.map((vp) => `• ${vp}`).join('\n'));
+    setAdditionalEditingInstructions(cmp.additionalEditingInstructions);
+    setIsActive(true);
     setIsModalOpen(true);
   };
 
@@ -88,7 +98,6 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
         assetTitle,
         valueProps: parsedValueProps,
         additionalEditingInstructions,
-        qualificationRulesOverride,
         isActive,
       };
 
@@ -265,12 +274,24 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
 
                       <div className="flex items-center gap-1">
                         <button
+                          type="button"
+                          onClick={() => handleOpenClone(cmp)}
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-purple-300 bg-purple-500/10 hover:bg-purple-500/20 border border-purple-500/25 transition-colors cursor-pointer"
+                          title={`Clone campaign ${cmp.name}`}
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Clone</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => handleOpenEdit(cmp)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
+                          title={`Edit campaign ${cmp.name}`}
                         >
                           <Edit className="w-4 h-4" />
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleDelete(cmp.code)}
                           className="action-btn action-retry"
                           title={`Delete campaign ${cmp.name}`}
@@ -318,8 +339,8 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
 
       {/* Modal: Create / Edit Campaign */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto">
+          <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-4">
             <h3 className="text-base font-bold text-slate-100">
               {editingCampaign ? 'Edit Campaign Configuration' : 'Create New Campaign'}
             </h3>
@@ -408,18 +429,54 @@ export default function CampaignsView({ clients, campaigns, onRefresh }: Campaig
                 />
               </div>
 
-              <div>
-                <label className="block text-slate-400 font-semibold mb-1">
-                  Qualification Rules Override (Optional)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Prospect must manage at least 200 AWS or GCP cloud instances."
-                  value={qualificationRulesOverride}
-                  onChange={(e) => setQualificationRulesOverride(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-200 focus:outline-none focus:border-purple-500"
-                />
-              </div>
+              {/* Live Read-Only PromptBuilder Injection Preview */}
+              {(() => {
+                const parsedPreviewProps = valuePropsText
+                  .split('\n')
+                  .map((line) => line.replace(/^[\s•*-]+/, '').trim())
+                  .filter(Boolean);
+                const parentClient =
+                  clients.find((c) => c.code.toUpperCase() === (clientCode || '').toUpperCase()) ||
+                  ({
+                    id: 'preview-client',
+                    name: 'Selected Client',
+                    code: (clientCode || 'CLIENT').toUpperCase(),
+                    globalPrompt: '',
+                    isActive: true,
+                    promptVersion: 1,
+                    createdAt: '',
+                    updatedAt: '',
+                  } as ClientConfig);
+                const previewPrompt = PromptBuilder.buildPrompt({
+                  client: parentClient,
+                  campaign: {
+                    id: editingCampaign?.id || 'preview-campaign',
+                    name: name.trim() || 'Untitled Campaign',
+                    code: code.toUpperCase().trim() || 'CAMPAIGN_CODE',
+                    clientCode: parentClient.code,
+                    assetTitle: assetTitle.trim() || 'Solution Overview',
+                    valueProps: parsedPreviewProps,
+                    additionalEditingInstructions: additionalEditingInstructions.trim(),
+                    isActive,
+                    createdAt: '',
+                    updatedAt: '',
+                  },
+                });
+                return (
+                  <div className="rounded-xl border border-purple-500/25 bg-slate-950/90 p-3.5 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                        <Eye className="w-3.5 h-3.5" />
+                        Live Pitch Injection Preview (PromptBuilder)
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500">{previewPrompt.versionTag}</span>
+                    </div>
+                    <pre className="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] font-mono text-slate-300 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
+                      {previewPrompt.campaignPromptSection}
+                    </pre>
+                  </div>
+                );
+              })()}
 
               <div className="flex items-center gap-2">
                 <input

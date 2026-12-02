@@ -11,8 +11,8 @@ export function progressForStatus(status: string): { percent: number; label: str
       return { percent: 42, label: 'Transcribing call' };
     case 'AI_EDITING':
       return { percent: 68, label: 'Cleaning transcript' };
-    case 'QA_EVALUATING':
-      return { percent: 88, label: 'Writing agent feedback' };
+    case 'AI_VERIFYING':
+      return { percent: 88, label: 'Verifying CRM details' };
     case 'COMPLETED':
       return { percent: 100, label: 'Finished' };
     case 'FAILED':
@@ -24,7 +24,7 @@ export function progressForStatus(status: string): { percent: number; label: str
   }
 }
 
-const LIVE_STATUSES: JobStatus[] = ['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'QA_EVALUATING'];
+const LIVE_STATUSES: JobStatus[] = ['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING'];
 
 export function isLiveStatus(status: string) {
   return LIVE_STATUSES.includes(status as JobStatus);

@@ -1,5 +1,13 @@
 import { NextResponse } from 'next/server';
-import { currentUtcDay, dbStore, matchesDateRange, qaCategory, getLeadTrueDate } from '../../../lib/db/store';
+import {
+  currentUtcDay,
+  dbStore,
+  getLeadTrueDate,
+  isAllowedQueueQaStatus,
+  matchesDateRange,
+  matchesQaStatusFilter,
+} from '../../../lib/db/store';
+import { CampaignConfig, ClientConfig, ProcessingJobItem } from '../../../lib/types';
 
 export async function GET(req: Request) {
   try {
@@ -21,7 +29,63 @@ export async function GET(req: Request) {
     const rawLimit = limitParam === 'all' ? 0 : parseInt(limitParam || '25', 10);
     const limit = isNaN(rawLimit) ? 25 : rawLimit;
 
-    const allJobs = dbStore.getJobs();
+    // Build unified queue list:
+    // 1. All existing ProcessingJob rows (latest job per leadRef)
+    // 2. Plus all stored CRM leads whose QA status is one of the 9 allowed statuses
+    //    (Pending QA, TBD, In Progress, Qualified, Disqualified, Rework Needed, Reopened, Rectified, Duplicate/Supp)
+    const rawJobs = dbStore.getJobs();
+    const jobsByLeadRef = new Map<string, ProcessingJobItem>();
+    for (const job of rawJobs) {
+      const key = job.leadRef || job.id;
+      const existing = jobsByLeadRef.get(key);
+      if (
+        !existing ||
+        new Date(job.updatedAt || job.createdAt || 0).getTime() >=
+          new Date(existing.updatedAt || existing.createdAt || 0).getTime()
+      ) {
+        jobsByLeadRef.set(key, job);
+      }
+    }
+
+    const clientsMap = new Map<string, ClientConfig>();
+    dbStore.getClients().forEach((c) => clientsMap.set(c.code.trim().toUpperCase(), c));
+    const campaignsMap = new Map<string, CampaignConfig>();
+    dbStore.getCampaigns().forEach((cmp) => campaignsMap.set(cmp.code.trim().toUpperCase(), cmp));
+
+    const allJobs: ProcessingJobItem[] = [];
+    const seenLeadRefs = new Set<string>();
+
+    for (const job of jobsByLeadRef.values()) {
+      if (job.leadRef) seenLeadRefs.add(job.leadRef);
+      // Include every existing job if it is already processed/in-flight OR matches an allowed QA status
+      if (
+        job.status !== 'PENDING' ||
+        !job.lead ||
+        isAllowedQueueQaStatus(job.lead)
+      ) {
+        allJobs.push(job);
+      }
+    }
+
+    for (const lead of dbStore.getLeads()) {
+      if (seenLeadRefs.has(lead.leadRef)) continue;
+      if (dbStore.isLeadDismissed(lead.leadRef)) continue;
+      if (!isAllowedQueueQaStatus(lead)) continue;
+
+      seenLeadRefs.add(lead.leadRef);
+      allJobs.push({
+        id: `stored_${lead.id}`,
+        leadId: lead.id,
+        leadRef: lead.leadRef,
+        status: 'PENDING',
+        attempts: 0,
+        createdAt: getLeadTrueDate(lead) || lead.createdAt || new Date().toISOString(),
+        updatedAt: lead.updatedAt || lead.syncedAt || lead.createdAt || new Date().toISOString(),
+        lead,
+        client: lead.clientCode ? clientsMap.get(lead.clientCode.trim().toUpperCase()) : undefined,
+        campaign: lead.campaignCode ? campaignsMap.get(lead.campaignCode.trim().toUpperCase()) : undefined,
+      });
+    }
 
     // Calculate queue metrics across all jobs
     const todayStr = currentUtcDay();
@@ -30,7 +94,6 @@ export async function GET(req: Request) {
       'TRANSCRIBING',
       'AI_EDITING',
       'AI_VERIFYING',
-      'QA_EVALUATING',
     ]);
 
     const waitingCount = allJobs.filter((j) => j.status === 'PENDING' || (j.status as any) === 'QUEUED').length;
@@ -128,21 +191,16 @@ export async function GET(req: Request) {
       );
     }
 
-    // QA Status Filter
+    // QA Status Filter (supports all 9 CRM QA statuses + legacy categories)
     if (qaStatus && qaStatus !== 'ALL') {
-      const rawUpper = qaStatus.toUpperCase();
-      let wanted: string;
-      if (rawUpper === 'PENDING' || qaStatus === 'Pending QA') wanted = 'PENDING';
-      else if (rawUpper === 'QUALIFIED') wanted = 'QUALIFIED';
-      else if (rawUpper === 'NEEDS_REVIEW' || rawUpper === 'NEEDS REVIEW') wanted = 'NEEDS_REVIEW';
-      else if (rawUpper === 'REJECTED') wanted = 'REJECTED';
-      else wanted = rawUpper;
-      filteredJobs = filteredJobs.filter((j) => {
-        const catEffective = qaCategory(j.manualOverrideStatus || j.qaStatus || j.lead?.qaStatusCrm);
-        const catCrm = qaCategory(j.lead?.qaStatusCrm);
-        const catJob = qaCategory(j.manualOverrideStatus || j.qaStatus);
-        return catEffective === wanted || catCrm === wanted || catJob === wanted;
-      });
+      filteredJobs = filteredJobs.filter((j) =>
+        matchesQaStatusFilter(
+          qaStatus,
+          j.manualOverrideStatus || j.qaStatus || j.lead?.qaStatusCrm,
+          j.lead?.qaStatusCrm,
+          j.manualOverrideStatus || j.qaStatus
+        )
+      );
     }
 
     // Date Range Filter
@@ -204,20 +262,26 @@ export async function GET(req: Request) {
       );
     }
 
-    const qualityScores = filteredJobs
-      .map((job) => job.qaResultJson?.overallScore)
-      .filter((score): score is number => typeof score === 'number' && !Number.isNaN(score));
-    const averageQuality = qualityScores.length
-      ? Number((qualityScores.reduce((sum, score) => sum + score, 0) / qualityScores.length).toFixed(1))
-      : null;
-
     const totalFilteredJobs = filteredJobs.length;
     const totalPages = limit > 0 ? Math.ceil(totalFilteredJobs / limit) || 1 : 1;
     const validPage = isNaN(page) ? 1 : Math.max(1, Math.min(page, totalPages));
 
-    const paginatedJobs = limit > 0
+    const rawPaginatedJobs = limit > 0
       ? filteredJobs.slice((validPage - 1) * limit, validPage * limit)
       : filteredJobs;
+
+    const paginatedJobs = rawPaginatedJobs.map((job) => {
+      if (!job.lead) return job;
+      const trueDate = getLeadTrueDate(job.lead) || job.lead.createdAt;
+      const { rawLeadData, ...lightLead } = job.lead;
+      return {
+        ...job,
+        lead: {
+          ...lightLead,
+          createdAt: trueDate || lightLead.createdAt,
+        },
+      };
+    });
 
     return NextResponse.json({
       success: true,
@@ -225,8 +289,8 @@ export async function GET(req: Request) {
       queueStats,
       qualitySummary: {
         utcDay: todayStr,
-        scoredCount: qualityScores.length,
-        averageQuality,
+        scoredCount: 0,
+        averageQuality: null,
       },
       pagination: {
         page: validPage,

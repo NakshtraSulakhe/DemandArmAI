@@ -6,13 +6,13 @@ import { jobWorker } from '../../../../lib/jobs/jobWorker';
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
-    const job = dbStore.getJobById(id);
+    const job = (await dbStore.ensureJobLoaded(id)) || dbStore.getOrSynthesizeStoredJob(id);
 
     if (!job) {
       return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
     }
 
-    const auditLogs = dbStore.getAuditLogs(job.id);
+    const auditLogs = job.id.startsWith('stored_') ? [] : dbStore.getAuditLogs(job.id);
 
     return NextResponse.json({
       success: true,
@@ -51,7 +51,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   try {
     const { id } = await params;
     const body = await req.json();
-    const job = dbStore.getJobById(id);
+    const job = (await dbStore.ensureJobLoaded(id)) || dbStore.materializeJobForLead(id);
 
     if (!job) {
       return NextResponse.json({ success: false, error: 'Job not found' }, { status: 404 });
@@ -59,13 +59,31 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
 
     const { manualOverrideStatus, manualOverrideNotes, editedTranscript, reviewedBy } = body;
 
-    // 1. Manual transcript correction
-    if (editedTranscript !== undefined && editedTranscript !== job.editedTranscript) {
+    // 1. Manual transcript correction — sync both editedTranscript and verifiedTranscript
+    if (
+      editedTranscript !== undefined &&
+      (editedTranscript !== job.editedTranscript || editedTranscript !== job.verifiedTranscript)
+    ) {
+      const editorName = (reviewedBy || 'Admin').trim() || 'Admin';
+      const editedAt = new Date().toISOString();
       job.editedTranscript = editedTranscript;
+      job.verifiedTranscript = editedTranscript;
+      job.verificationResult = {
+        status: job.verificationResult?.status || 'VERIFIED_WITH_CORRECTIONS',
+        hasCorrections: job.verificationResult?.hasCorrections ?? false,
+        hasAssetMismatch: job.verificationResult?.hasAssetMismatch ?? false,
+        corrections: job.verificationResult?.corrections || [],
+        detectedLeadDetails: job.verificationResult?.detectedLeadDetails,
+        verifiedAt: job.verificationResult?.verifiedAt || editedAt,
+        manuallyEdited: true,
+        manuallyEditedBy: editorName,
+        manuallyEditedAt: editedAt,
+        summary: `Manually edited by ${editorName} on ${new Date(editedAt).toLocaleString()}.`,
+      };
       dbStore.addAuditLog(
         job.id,
-        'MANUAL_TRANSCRIPT_EDIT',
-        `Edited transcript manually updated by ${reviewedBy || 'Admin'}.`
+        'MANUALLY_EDITED',
+        `Transcript manually edited by ${editorName} and synced to Verified Transcript.`
       );
     }
 
@@ -88,10 +106,11 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
       await pushQaResultToCrm(job, job.lead);
     }
     const updatedJob = dbStore.getJobById(job.id);
+    const auditLogs = dbStore.getAuditLogs(job.id);
 
     return NextResponse.json({
       success: true,
-      job: updatedJob,
+      job: updatedJob ? { ...updatedJob, auditLogs } : updatedJob,
     });
   } catch (err: any) {
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });

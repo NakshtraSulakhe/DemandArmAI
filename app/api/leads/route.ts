@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server';
-import { dbStore, matchesDateRange, qaCategory, getLeadTrueDate } from '../../../lib/db/store';
+import {
+  dbStore,
+  getLeadTrueDate,
+  isAllowedQueueQaStatus,
+  matchesDateRange,
+  matchesQaStatusFilter,
+  qaCategory,
+} from '../../../lib/db/store';
 import { CrmLeadItem, ProcessingJobItem } from '../../../lib/types';
 
 export async function GET(req: Request) {
@@ -39,7 +46,7 @@ export async function GET(req: Request) {
       let effectiveProcStatus = 'Not Eligible';
       let effectiveTranscriptStatus = 'Not Generated';
 
-      const isPendingQa = (lead.qaStatusCrm || '').toString().toLowerCase().includes('pending');
+      const isQueueAllowedStatus = isAllowedQueueQaStatus(lead);
       const hasRecording = !!(lead.recordingUrl || (lead.recordings && lead.recordings.length > 0));
 
       if (job) {
@@ -58,25 +65,20 @@ export async function GET(req: Request) {
         } else if (job.status === 'SKIPPED') {
           effectiveProcStatus = 'Skipped';
           effectiveTranscriptStatus = 'Not Generated';
-        } else if (['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING', 'QA_EVALUATING'].includes(job.status)) {
+        } else if (['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING'].includes(job.status)) {
           effectiveProcStatus = 'Processing';
           effectiveTranscriptStatus = 'Generating';
         } else {
           effectiveProcStatus = 'Queued';
           effectiveTranscriptStatus = 'Pending';
         }
-      } else if (!isPendingQa) {
+      } else if (!isQueueAllowedStatus) {
         effectiveProcStatus = 'Not Eligible';
       } else if (!hasRecording) {
         effectiveProcStatus = 'Waiting Recording';
       } else {
         effectiveProcStatus = 'Queued';
       }
-
-      // Pre-Edit & Post-Edit scores from job if available
-      const preEditScore = job?.rawTranscript ? 7 : null;
-      const postEditScore = job?.editedTranscript ? 9 : null;
-      const aiQaStatus = job?.manualOverrideStatus || job?.qaStatus || (job?.editedTranscript ? 'QA_READY' : 'PENDING');
 
       const { rawLeadData, ...lightLead } = lead;
 
@@ -85,9 +87,6 @@ export async function GET(req: Request) {
         job,
         processingStatus: effectiveProcStatus,
         transcriptStatus: effectiveTranscriptStatus,
-        preEditScore,
-        postEditScore,
-        aiQaStatus,
       };
     });
 
@@ -118,20 +117,14 @@ export async function GET(req: Request) {
     }
 
     if (crmQaStatus && crmQaStatus !== 'ALL') {
-      const rawUpper = crmQaStatus.toUpperCase();
-      let wanted: string;
-      if (rawUpper === 'PENDING' || crmQaStatus === 'Pending QA') wanted = 'PENDING';
-      else if (rawUpper === 'QUALIFIED') wanted = 'QUALIFIED';
-      else if (rawUpper === 'NEEDS_REVIEW' || rawUpper === 'NEEDS REVIEW') wanted = 'NEEDS_REVIEW';
-      else if (rawUpper === 'REJECTED') wanted = 'REJECTED';
-      else wanted = rawUpper;
-      mappedLeads = mappedLeads.filter((l) => {
-        const catEffective = qaCategory(l.job?.manualOverrideStatus || l.job?.qaStatus || l.qaStatusCrm);
-        const catCrm = qaCategory(l.qaStatusCrm);
-        const catJob = qaCategory(l.job?.manualOverrideStatus || l.job?.qaStatus);
-        // Matches if either the effective category, CRM category, or Job QA category matches
-        return catEffective === wanted || catCrm === wanted || catJob === wanted;
-      });
+      mappedLeads = mappedLeads.filter((l) =>
+        matchesQaStatusFilter(
+          crmQaStatus,
+          l.job?.manualOverrideStatus || l.job?.qaStatus || l.qaStatusCrm,
+          l.qaStatusCrm,
+          l.job?.manualOverrideStatus || l.job?.qaStatus
+        )
+      );
     }
 
     if (processingStatus && processingStatus !== 'ALL') {
@@ -182,7 +175,7 @@ export async function GET(req: Request) {
 
     const leadCategory = (lead: CrmLeadItem) =>
       qaCategory(jobsMap.get(lead.leadRef)?.manualOverrideStatus || jobsMap.get(lead.leadRef)?.qaStatus || lead.qaStatusCrm);
-    const pendingStatuses = new Set(['PENDING', 'QUEUED', 'AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'QA_EVALUATING']);
+    const pendingStatuses = new Set(['PENDING', 'QUEUED', 'AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING']);
     const stats = {
       totalLeads: allLeads.length,
       totalJobs: jobsMap.size,
@@ -194,8 +187,7 @@ export async function GET(req: Request) {
     };
 
     const directoryJobs = paginatedLeads.map((lead) => {
-      // const { job, rawLeadData, processingStatus, transcriptStatus, preEditScore, postEditScore, aiQaStatus, ...storedLead } = lead;
-      const { job, processingStatus, transcriptStatus, preEditScore, postEditScore, aiQaStatus, ...storedLead } = lead;
+      const { job, processingStatus, transcriptStatus, ...storedLead } = lead;
       if (job) {
         return { ...job, lead: storedLead };
       }

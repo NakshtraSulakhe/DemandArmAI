@@ -1,11 +1,8 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { consoleSessionToken } from '@/lib/security/session';
+import { consoleSessionToken, verifySessionToken } from '@/lib/security/session';
 
 export async function proxy(request: NextRequest) {
-  const password = process.env.ADMIN_PASSWORD;
-  if (!password) return NextResponse.next();
-
   const path = request.nextUrl.pathname;
   if (
     path.startsWith('/api/auth') ||
@@ -17,7 +14,12 @@ export async function proxy(request: NextRequest) {
 
   if (!path.startsWith('/api/')) return NextResponse.next();
 
-  if (request.cookies.get('qa_session')?.value === consoleSessionToken(password)) {
+  const password = process.env.ADMIN_PASSWORD;
+  const sessionCookie = request.cookies.get('qa_session')?.value;
+  if (
+    sessionCookie &&
+    (verifySessionToken(sessionCookie) !== null || (password && sessionCookie === consoleSessionToken(password)))
+  ) {
     return NextResponse.next();
   }
 

@@ -12,6 +12,19 @@ import {
   AppUser,
 } from '../types';
 import { hashPassword } from '../security/session';
+import {
+  ALLOWED_QUEUE_QA_STATUSES,
+  isAllowedQueueQaStatus,
+  matchesQaStatusFilter,
+  normalizeQaStatusLabel,
+} from '../utils/qaStatuses';
+
+export {
+  ALLOWED_QUEUE_QA_STATUSES,
+  isAllowedQueueQaStatus,
+  matchesQaStatusFilter,
+  normalizeQaStatusLabel,
+};
 
 const DATA_DIR = path.join(process.cwd(), '.data');
 const STORE_FILE = path.join(DATA_DIR, 'db_store.json');
@@ -50,7 +63,7 @@ const DEFAULT_SETTINGS: SystemSettingsConfig = {
   maxConcurrency: 3,
   autoSyncInterval: 15,
   autoGenerateTranscripts: true,
-  autoQaEvaluation: true,
+  autoQaEvaluation: false,
   isProcessingPaused: false,
   audioRetentionDays: 90,
   sttCostPerMinute: 0.016,
@@ -210,6 +223,13 @@ function leadDetailPayload(lead: CrmLeadItem): string | null {
   return Object.keys(raw).length ? safeStringify(raw) : null;
 }
 
+function normalizeLegacyJobStatus(status: string | undefined, hasVerifiedTranscript?: boolean): ProcessingJobItem['status'] {
+  if (status === 'QA_EVALUATING') {
+    return hasVerifiedTranscript ? 'COMPLETED' : 'AI_VERIFYING';
+  }
+  return (status || 'PENDING') as ProcessingJobItem['status'];
+}
+
 function safeStringify(val: any): string {
   if (val === null || val === undefined) return '';
   if (typeof val === 'string') return val;
@@ -235,6 +255,8 @@ async function withDbTimeout<T>(promise: Promise<T>, timeoutMs: number = 2500): 
   }
 }
 
+const globalForDbStore = globalThis as unknown as { __demandArmDbStore?: LocalDbStore };
+
 export class LocalDbStore {
   private static instance: LocalDbStore;
 
@@ -255,6 +277,9 @@ export class LocalDbStore {
   private isDbAvailable: boolean | null = null;
   private lastDbCheck: number = 0;
   private dbCheckCooldownMs: number = 60000;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private isWritingLocalFile = false;
+  private pendingLocalWrite = false;
 
   private async isDatabaseReachable(): Promise<boolean> {
     const now = Date.now();
@@ -288,10 +313,11 @@ export class LocalDbStore {
   }
 
   public static getInstance(): LocalDbStore {
-    if (!LocalDbStore.instance) {
-      LocalDbStore.instance = new LocalDbStore();
+    if (!globalForDbStore.__demandArmDbStore) {
+      globalForDbStore.__demandArmDbStore = new LocalDbStore();
     }
-    return LocalDbStore.instance;
+    LocalDbStore.instance = globalForDbStore.__demandArmDbStore;
+    return globalForDbStore.__demandArmDbStore;
   }
 
   private init() {
@@ -323,9 +349,12 @@ export class LocalDbStore {
     }
 
     // Hydrate & Sync asynchronously from Prisma DB with timeout protection
-    this.syncFromDb().catch((err) => {
-      console.warn('Failed async initial DB sync:', err);
-    });
+    // Skip eager DB hydration/mirroring during `next build` static analysis to avoid parallel worker races.
+    if (process.env.NEXT_PHASE !== 'phase-production-build') {
+      this.syncFromDb().catch((err) => {
+        console.warn('Failed async initial DB sync:', err);
+      });
+    }
   }
 
   public async syncFromDb(): Promise<void> {
@@ -484,16 +513,18 @@ export class LocalDbStore {
       // Processing Jobs
       const dbJobs = await withDbTimeout(prisma.processingJob.findMany(), 20000);
       if (dbJobs) {
-        const mappedJobs = dbJobs.map((j) => ({
+        const mappedJobs = dbJobs.map((j) => {
+          const verifiedTranscript = safeParseJson<any>((j as any).verifiedTranscript, (j as any).verifiedTranscript || undefined);
+          return {
           id: j.id,
           leadId: j.leadId,
           leadRef: j.leadRef,
-          status: j.status as any,
+          status: normalizeLegacyJobStatus(j.status, Boolean(verifiedTranscript)),
           stepError: j.stepError || undefined,
           gcsAudioUri: j.gcsAudioUri || undefined,
           rawTranscript: safeParseJson<any>(j.rawTranscript, j.rawTranscript || undefined),
           editedTranscript: safeParseJson<any>(j.editedTranscript, j.editedTranscript || undefined),
-          verifiedTranscript: safeParseJson<any>((j as any).verifiedTranscript, (j as any).verifiedTranscript || undefined),
+          verifiedTranscript,
           verificationResult: safeParseJson<any>((j as any).verificationResult, undefined),
           promptVersionUsed: j.promptVersionUsed || undefined,
           qaStatus: (j.qaStatus as any) || undefined,
@@ -509,7 +540,8 @@ export class LocalDbStore {
           processingDurationMs: j.processingDurationMs || 0,
           createdAt: j.createdAt.toISOString(),
           updatedAt: j.updatedAt.toISOString(),
-        }));
+          };
+        });
         this.data.jobs = this.mergeByKey(localJobs, mappedJobs, (job) => job.id);
       }
 
@@ -552,13 +584,39 @@ export class LocalDbStore {
   }
 
   private persistLocalFile() {
+    // Debounce and write asynchronously so a large local backup (e.g. 10k+ leads) never blocks the Node event loop.
+    if (this.persistTimer) {
+      this.pendingLocalWrite = true;
+      return;
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.flushLocalFileAsync();
+    }, 1500);
+    if (typeof this.persistTimer.unref === 'function') {
+      this.persistTimer.unref();
+    }
+  }
+
+  private async flushLocalFileAsync(): Promise<void> {
+    if (this.isWritingLocalFile) {
+      this.pendingLocalWrite = true;
+      return;
+    }
+    this.isWritingLocalFile = true;
+    this.pendingLocalWrite = false;
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      fs.writeFileSync(STORE_FILE, JSON.stringify(this.data, null, 2), 'utf-8');
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
+      const payload = JSON.stringify(this.data);
+      await fs.promises.writeFile(STORE_FILE, payload, 'utf-8');
     } catch (e) {
       console.error('Error writing store file backup:', e);
+    } finally {
+      this.isWritingLocalFile = false;
+      if (this.pendingLocalWrite) {
+        this.pendingLocalWrite = false;
+        this.persistLocalFile();
+      }
     }
   }
 
@@ -584,9 +642,11 @@ export class LocalDbStore {
   public async ensureConfigBackupImported(): Promise<void> {
     if (this.configBackupImported) return;
     this.configBackupImported = true;
+    if (this.data.clients.length > 0) return;
     try {
       if (!fs.existsSync(STORE_FILE)) return;
-      const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf-8')) as Partial<LocalStoreData>;
+      const rawText = await fs.promises.readFile(STORE_FILE, 'utf-8');
+      const parsed = JSON.parse(rawText) as Partial<LocalStoreData>;
       const fileClients = Array.isArray(parsed.clients) ? parsed.clients : [];
       const fileCampaigns = Array.isArray(parsed.campaigns) ? parsed.campaigns : [];
       const filePrompts = Array.isArray(parsed.clientPrompts) ? parsed.clientPrompts : [];
@@ -762,8 +822,8 @@ export class LocalDbStore {
           geminiMaxTokens: settings.geminiMaxTokens,
           maxConcurrency: settings.maxConcurrency,
           autoSyncInterval: settings.autoSyncInterval,
-          autoGenerateTranscripts: settings.autoGenerateTranscripts,
-          autoQaEvaluation: settings.autoQaEvaluation,
+          autoGenerateTranscripts: settings.autoGenerateTranscripts ?? true,
+          autoQaEvaluation: Boolean(settings.autoQaEvaluation ?? false),
           isProcessingPaused: !!settings.isProcessingPaused,
           webhookSecret: settings.webhookSecret || '',
           crmWritebackUrl: settings.crmWritebackUrl || '',
@@ -792,8 +852,8 @@ export class LocalDbStore {
           geminiMaxTokens: settings.geminiMaxTokens,
           maxConcurrency: settings.maxConcurrency,
           autoSyncInterval: settings.autoSyncInterval,
-          autoGenerateTranscripts: settings.autoGenerateTranscripts,
-          autoQaEvaluation: settings.autoQaEvaluation,
+          autoGenerateTranscripts: settings.autoGenerateTranscripts ?? true,
+          autoQaEvaluation: Boolean(settings.autoQaEvaluation ?? false),
           isProcessingPaused: !!settings.isProcessingPaused,
           webhookSecret: settings.webhookSecret || '',
           crmWritebackUrl: settings.crmWritebackUrl || '',
@@ -822,7 +882,7 @@ export class LocalDbStore {
         update: {
           name: client.name,
           globalPrompt: client.globalPrompt,
-          qualificationCriteria: client.qualificationCriteria,
+          qualificationCriteria: client.qualificationCriteria || '',
           isActive: client.isActive,
         },
         create: {
@@ -830,7 +890,7 @@ export class LocalDbStore {
           name: client.name,
           code: client.code,
           globalPrompt: client.globalPrompt,
-          qualificationCriteria: client.qualificationCriteria,
+          qualificationCriteria: client.qualificationCriteria || '',
           isActive: client.isActive,
         },
       });
@@ -849,33 +909,64 @@ export class LocalDbStore {
       const parent = this.data.clients.find((client) => client.code.trim().toUpperCase() === cmp.clientCode.trim().toUpperCase());
       if (parent) await this.persistClientToDb(parent);
 
-      await prisma.campaign.upsert({
+      const updateData = {
+        name: cmp.name,
+        clientCode: cmp.clientCode,
+        assetTitle: cmp.assetTitle,
+        valueProps: safeStringify(cmp.valueProps),
+        additionalEditingInstructions: cmp.additionalEditingInstructions,
+        qualificationRulesOverride: cmp.qualificationRulesOverride || null,
+        isActive: cmp.isActive,
+      };
+
+      const existingByCode = await prisma.campaign.findUnique({
         where: { code: cmp.code },
-        update: {
-          name: cmp.name,
-          clientCode: cmp.clientCode,
-          assetTitle: cmp.assetTitle,
-          valueProps: safeStringify(cmp.valueProps),
-          additionalEditingInstructions: cmp.additionalEditingInstructions,
-          qualificationRulesOverride: cmp.qualificationRulesOverride || null,
-          isActive: cmp.isActive,
-        },
-        create: {
-          id: cmp.id,
-          name: cmp.name,
+        select: { id: true },
+      });
+
+      if (existingByCode) {
+        await prisma.campaign.update({
+          where: { code: cmp.code },
+          data: updateData,
+        });
+        return;
+      }
+
+      const existingById = cmp.id
+        ? await prisma.campaign.findUnique({ where: { id: cmp.id }, select: { id: true } })
+        : null;
+
+      await prisma.campaign.create({
+        data: {
+          ...(cmp.id && !existingById ? { id: cmp.id } : {}),
           code: cmp.code,
-          clientCode: cmp.clientCode,
-          assetTitle: cmp.assetTitle,
-          valueProps: safeStringify(cmp.valueProps),
-          additionalEditingInstructions: cmp.additionalEditingInstructions,
-          qualificationRulesOverride: cmp.qualificationRulesOverride || null,
-          isActive: cmp.isActive,
+          ...updateData,
         },
       });
     } catch (e: any) {
       if (e?.code === 'P1001' || e?.message?.includes('database server') || e?.message?.includes('localhost:3306')) {
         this.isDbAvailable = false;
         return;
+      }
+      if (e?.code === 'P2002') {
+        try {
+          await prisma.campaign.update({
+            where: { code: cmp.code },
+            data: {
+              name: cmp.name,
+              clientCode: cmp.clientCode,
+              assetTitle: cmp.assetTitle,
+              valueProps: safeStringify(cmp.valueProps),
+              additionalEditingInstructions: cmp.additionalEditingInstructions,
+              qualificationRulesOverride: cmp.qualificationRulesOverride || null,
+              isActive: cmp.isActive,
+            },
+          });
+          return;
+        } catch {
+          // Concurrent insert already persisted this campaign
+          return;
+        }
       }
       console.error('Prisma persistCampaign error:', e);
     }
@@ -1371,7 +1462,7 @@ export class LocalDbStore {
   }
 
   public deleteLeads(ids: string[]): { deleted: string[]; blocked: string[] } {
-    const live = new Set(['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'QA_EVALUATING']);
+    const live = new Set(['AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING']);
     const deleted: string[] = [];
     const blocked: string[] = [];
     const targets = new Set<string>();
@@ -1413,12 +1504,12 @@ export class LocalDbStore {
 
   public isQueueEligible(lead: CrmLeadItem, job?: ProcessingJobItem): boolean {
     if (this.isLeadDismissed(lead.leadRef)) return false;
-    const isPendingQa = isPendingCrmQa(lead);
+    const hasAllowedStatus = isAllowedQueueQaStatus(lead);
     const hasRecording = !!(lead.recordingUrl || (lead.recordings && lead.recordings.length > 0));
     const isCompleted = job?.status === 'COMPLETED' || !!job?.editedTranscript;
-    const isActiveOrQueued = job && ['PENDING', 'QUEUED', 'AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING', 'QA_EVALUATING'].includes(job.status);
+    const isActiveOrQueued = job && ['PENDING', 'QUEUED', 'AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING'].includes(job.status);
 
-    return isPendingQa && hasRecording && !isCompleted && !isActiveOrQueued;
+    return hasAllowedStatus && hasRecording && !isCompleted && !isActiveOrQueued;
   }
 
   public getLeadByRef(leadRef: string): CrmLeadItem | undefined {
@@ -1454,6 +1545,7 @@ export class LocalDbStore {
       const campaign = (lead?.campaignCode && campaignsMap.get(lead.campaignCode.trim().toUpperCase())) || job.campaign;
       return {
         ...job,
+        status: normalizeLegacyJobStatus(job.status, Boolean(job.verifiedTranscript)),
         lead,
         client,
         campaign,
@@ -1468,21 +1560,197 @@ export class LocalDbStore {
   }
 
   public getJobById(id: string): ProcessingJobItem | undefined {
-    const rawJob = this.data.jobs.find((j) => j.id === id || j.leadRef === id || j.leadId === id);
+    const cleanLeadKey = id.startsWith('stored_') ? id.slice('stored_'.length) : '';
+    const storedLead = cleanLeadKey
+      ? this.data.leads.find((l) => l.id === cleanLeadKey || l.leadRef === cleanLeadKey)
+      : undefined;
+
+    const rawJob = this.data.jobs.find(
+      (j) =>
+        j.id === id ||
+        j.leadRef === id ||
+        j.leadId === id ||
+        (storedLead && (j.leadId === storedLead.id || j.leadRef === storedLead.leadRef))
+    );
     if (!rawJob) return undefined;
 
-    const lead = this.data.leads.find((l) => l.id === rawJob.leadId || l.leadRef === rawJob.leadRef);
+    const lead = storedLead || this.data.leads.find((l) => l.id === rawJob.leadId || l.leadRef === rawJob.leadRef);
     const client = lead ? this.getClientByCode(lead.clientCode) : undefined;
     const campaign = lead ? this.getCampaignByCode(lead.campaignCode) : undefined;
     const auditLogs = this.getAuditLogs(rawJob.id);
 
     return {
       ...rawJob,
+      status: normalizeLegacyJobStatus(rawJob.status, Boolean(rawJob.verifiedTranscript)),
       lead,
       client,
       campaign,
       auditLogs,
     };
+  }
+
+  /**
+   * Returns a read-only synthetic PENDING job view for a stored_* lead that has not yet
+   * been materialized into a ProcessingJob record.
+   */
+  public getOrSynthesizeStoredJob(id: string): ProcessingJobItem | undefined {
+    const existing = this.getJobById(id);
+    if (existing) return existing;
+    if (!id.startsWith('stored_')) return undefined;
+
+    const leadKey = id.slice('stored_'.length);
+    const lead = this.data.leads.find((l) => l.id === leadKey || l.leadRef === leadKey);
+    if (!lead) return undefined;
+
+    return {
+      id: `stored_${lead.id}`,
+      leadId: lead.id,
+      leadRef: lead.leadRef,
+      status: 'PENDING',
+      attempts: 0,
+      createdAt: lead.createdAt || new Date().toISOString(),
+      updatedAt: lead.updatedAt || lead.syncedAt || lead.createdAt || new Date().toISOString(),
+      lead,
+      client: this.getClientByCode(lead.clientCode),
+      campaign: this.getCampaignByCode(lead.campaignCode),
+      auditLogs: [],
+    };
+  }
+
+  /**
+   * Materializes a stored_* lead into a persisted ProcessingJob if no job exists yet,
+   * or returns the existing ProcessingJob for that lead.
+   */
+  public materializeJobForLead(id: string): ProcessingJobItem | undefined {
+    const existing = this.getJobById(id);
+    if (existing) return existing;
+    if (!id.startsWith('stored_')) return undefined;
+
+    const leadKey = id.slice('stored_'.length);
+    const lead = this.data.leads.find((l) => l.id === leadKey || l.leadRef === leadKey);
+    if (!lead) return undefined;
+
+    const now = new Date().toISOString();
+    const created: ProcessingJobItem = {
+      id: `job_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      leadId: lead.id,
+      leadRef: lead.leadRef,
+      status: 'PENDING',
+      attempts: 0,
+      createdAt: now,
+      updatedAt: now,
+      lead,
+      client: this.getClientByCode(lead.clientCode),
+      campaign: this.getCampaignByCode(lead.campaignCode),
+    };
+    this.saveJob(created);
+    return this.getJobById(created.id) || created;
+  }
+
+  /**
+   * Resolves a job from memory/disk first, falling back to a direct MySQL lookup
+   * so freshly synced or cross-process jobs are never reported as "Job not found".
+   */
+  public async ensureJobLoaded(id: string): Promise<ProcessingJobItem | undefined> {
+    const existing = this.getJobById(id);
+    if (existing) return existing;
+
+    try {
+      const dbJob = await withDbTimeout(
+        prisma.processingJob.findFirst({
+          where: {
+            OR: [{ id }, { leadRef: id }, { leadId: id }],
+          },
+          include: {
+            lead: true,
+            auditLogs: { orderBy: { timestamp: 'desc' }, take: 50 },
+          },
+        }),
+        5000
+      );
+
+      if (!dbJob) return undefined;
+
+      if (dbJob.lead) {
+        const l = dbJob.lead;
+        const raw = safeParseJson<any>(l.rawLeadData, null);
+        const mappedLead: CrmLeadItem = {
+          id: l.id,
+          leadRef: l.leadRef,
+          clientCode: l.clientCode,
+          campaignCode: l.campaignCode,
+          campaignName: l.campaignName || '',
+          agentId: l.agentId || '',
+          agentName: l.agentName || '',
+          contactName: l.contactName,
+          companyName: l.companyName,
+          companySize: l.companySize || '',
+          industry: l.industry || '',
+          country: l.country || '',
+          jobTitle: l.jobTitle || '',
+          email: l.email || '',
+          phone: l.phone || '',
+          recordingUrl: l.recordingUrl,
+          qaStatusCrm: l.qaStatusCrm || 'Pending',
+          rawLeadData: raw,
+          recordings: Array.isArray(raw?.recordings) ? raw.recordings : undefined,
+          syncedAt: l.syncedAt.toISOString(),
+          createdAt: raw?.created_at_utc || raw?.created_at || raw?.lead_date || l.createdAt.toISOString(),
+          updatedAt: l.updatedAt.toISOString(),
+        };
+        const leadIdx = this.data.leads.findIndex((item) => item.id === mappedLead.id || item.leadRef === mappedLead.leadRef);
+        if (leadIdx >= 0) this.data.leads[leadIdx] = mappedLead;
+        else this.data.leads.push(mappedLead);
+      }
+
+      const mappedJob: ProcessingJobItem = {
+        id: dbJob.id,
+        leadId: dbJob.leadId,
+        leadRef: dbJob.leadRef,
+        status: normalizeLegacyJobStatus(dbJob.status, Boolean((dbJob as any).verifiedTranscript)),
+        stepError: dbJob.stepError || undefined,
+        gcsAudioUri: dbJob.gcsAudioUri || undefined,
+        rawTranscript: safeParseJson<any>(dbJob.rawTranscript, dbJob.rawTranscript || undefined),
+        editedTranscript: safeParseJson<any>(dbJob.editedTranscript, dbJob.editedTranscript || undefined),
+        verifiedTranscript: safeParseJson<any>((dbJob as any).verifiedTranscript, (dbJob as any).verifiedTranscript || undefined),
+        verificationResult: safeParseJson<any>((dbJob as any).verificationResult, undefined),
+        promptVersionUsed: dbJob.promptVersionUsed || undefined,
+        qaStatus: (dbJob.qaStatus as any) || undefined,
+        qaResultJson: safeParseJson<any>(dbJob.qaResultJson, dbJob.qaResultJson || undefined),
+        manualOverrideStatus: (dbJob.manualOverrideStatus as any) || undefined,
+        manualOverrideNotes: dbJob.manualOverrideNotes || undefined,
+        reviewedBy: dbJob.reviewedBy || undefined,
+        reviewedAt: dbJob.reviewedAt ? dbJob.reviewedAt.toISOString() : undefined,
+        attempts: dbJob.attempts,
+        promptTokens: dbJob.promptTokens || 0,
+        completionTokens: dbJob.completionTokens || 0,
+        audioDurationSeconds: dbJob.audioDurationSeconds || 0,
+        processingDurationMs: dbJob.processingDurationMs || 0,
+        createdAt: dbJob.createdAt.toISOString(),
+        updatedAt: dbJob.updatedAt.toISOString(),
+      };
+      const jobIdx = this.data.jobs.findIndex((item) => item.id === mappedJob.id);
+      if (jobIdx >= 0) this.data.jobs[jobIdx] = mappedJob;
+      else this.data.jobs.push(mappedJob);
+
+      if (Array.isArray(dbJob.auditLogs)) {
+        for (const a of dbJob.auditLogs) {
+          if (!this.data.auditLogs.some((item) => item.id === a.id)) {
+            this.data.auditLogs.push({
+              id: a.id,
+              jobId: a.jobId || undefined,
+              action: a.action,
+              details: a.details,
+              timestamp: a.timestamp.toISOString(),
+            });
+          }
+        }
+      }
+
+      return this.getJobById(dbJob.id);
+    } catch {
+      return undefined;
+    }
   }
 
   public saveJob(job: ProcessingJobItem, autoPersist: boolean = true): ProcessingJobItem {
@@ -1869,7 +2137,7 @@ export class LocalDbStore {
       PENDING: jobs.filter((j) => j.status === 'PENDING').length,
       TRANSCRIBING: jobs.filter((j) => j.status === 'TRANSCRIBING').length,
       AI_EDITING: jobs.filter((j) => j.status === 'AI_EDITING').length,
-      QA_EVALUATING: jobs.filter((j) => j.status === 'QA_EVALUATING').length,
+      AI_VERIFYING: jobs.filter((j) => j.status === 'AI_VERIFYING').length,
       FAILED: jobs.filter((j) => j.status === 'FAILED').length,
     };
     const statusDistribution = Object.keys(statusCounts).map((status) => ({

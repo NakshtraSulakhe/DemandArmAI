@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Search,
   CheckCircle2,
@@ -15,11 +15,21 @@ import {
   FilterX,
   Sparkles,
   FileText,
+  Download,
+  RefreshCw,
 } from 'lucide-react';
 import { ClientConfig, CampaignConfig, ProcessingJobItem, UserRole } from '../../lib/types';
+import {
+  downloadTranscriptCsv,
+  formatCompactPromptVersion,
+  getClientCurrentPromptVersion,
+  isPromptVersionOutdated,
+} from '../../lib/utils/transcriptHelpers';
 import StatusBadge from './ui/StatusBadge';
 import EmptyState from './ui/EmptyState';
 import RowActions from './ui/RowActions';
+import { usePopup } from './ui/Popup';
+import type { ToastItem } from './ui/Toast';
 
 interface AllLeadsViewProps {
   stats: {
@@ -71,7 +81,9 @@ interface AllLeadsViewProps {
   onRetryJob: (jobId: string) => void;
   onJobFinished: (job: ProcessingJobItem) => void;
   onActionError: (message: string) => void;
+  onNotify?: (tone: ToastItem['tone'], message: string) => void;
   onDeleted?: () => void;
+  onBulkReprocessed?: () => void;
   isProcessingPaused?: boolean;
   onTogglePause?: () => void;
   userRole?: UserRole;
@@ -114,11 +126,83 @@ export default function AllLeadsView({
   onRetryJob,
   onJobFinished,
   onActionError,
+  onNotify,
   onDeleted,
+  onBulkReprocessed,
   isProcessingPaused = false,
   onTogglePause,
   userRole = 'ADMIN',
 }: AllLeadsViewProps) {
+  const popup = usePopup();
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkReprocessing, setBulkReprocessing] = useState<{ done: number; total: number } | null>(null);
+
+  const pageIds = jobs.map((job) => job.id);
+  const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.includes(id));
+  const somePageSelected = pageIds.some((id) => selectedIds.includes(id));
+  const selectedReprocessableJobs = jobs.filter((job) => selectedIds.includes(job.id) && !!job.rawTranscript);
+
+  useEffect(() => {
+    const visible = new Set(pageIds);
+    setSelectedIds((current) => {
+      const next = current.filter((id) => visible.has(id));
+      return next.length === current.length ? current : next;
+    });
+  }, [pageIds.join('|')]);
+
+  const toggleSelectAll = () => {
+    setSelectedIds((current) =>
+      allPageSelected ? current.filter((id) => !pageIds.includes(id)) : Array.from(new Set([...current, ...pageIds]))
+    );
+  };
+
+  const handleBulkReprocess = async () => {
+    const eligible = selectedReprocessableJobs;
+    if (eligible.length === 0) {
+      onNotify?.('warning', 'None of the selected leads have a raw transcript ready for AI re-editing.');
+      return;
+    }
+    setBulkReprocessing({ done: 0, total: eligible.length });
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      for (const job of eligible) {
+        try {
+          const res = await fetch(`/api/jobs/${job.id}/reprocess`, { method: 'POST' });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            succeeded += 1;
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+        setBulkReprocessing((prev) => (prev ? { ...prev, done: prev.done + 1 } : null));
+      }
+      setSelectedIds([]);
+      onBulkReprocessed?.();
+      onNotify?.(
+        failed > 0 && succeeded === 0 ? 'warning' : 'success',
+        `Bulk AI re-edit finished: ${succeeded} succeeded${failed > 0 ? `, ${failed} failed` : ''}.`
+      );
+    } finally {
+      setBulkReprocessing(null);
+    }
+  };
+
+  const handleExportCsv = (onlySelected = false) => {
+    const rows = onlySelected && selectedIds.length > 0
+      ? jobs.filter((job) => selectedIds.includes(job.id))
+      : jobs;
+    if (rows.length === 0) {
+      onNotify?.('warning', 'No leads available to export.');
+      return;
+    }
+    downloadTranscriptCsv(rows, `all-leads-transcripts-page-${pagination?.page || 1}.csv`);
+    onNotify?.('success', `Exported ${rows.length} lead${rows.length === 1 ? '' : 's'} with transcripts to CSV.`);
+  };
+
   const availableCampaigns =
     selectedClientCode !== 'ALL'
       ? campaigns.filter((c) => c.clientCode.toUpperCase() === selectedClientCode.toUpperCase())
@@ -140,6 +224,20 @@ export default function AllLeadsView({
           </p>
         </div>
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => handleExportCsv(selectedIds.length > 0)}
+            disabled={jobs.length === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-40"
+            title={
+              selectedIds.length > 0
+                ? `Export ${selectedIds.length} selected lead(s) with Raw & Verified Transcripts`
+                : 'Export current page leads with Raw & Verified Transcripts'
+            }
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            <span>{selectedIds.length > 0 ? `Export CSV (${selectedIds.length})` : 'Export CSV'}</span>
+          </button>
           <span className="px-3.5 py-1.5 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-400 text-xs font-bold shadow-sm">
             Total Leads: {stats.totalLeads}
           </span>
@@ -201,7 +299,7 @@ export default function AllLeadsView({
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl font-black text-emerald-400 mt-2">{stats.qualifiedLeads}</div>
-          <p className="text-[10px] text-slate-500 mt-1">QA Criteria Satisfied</p>
+          <p className="text-[10px] text-slate-500 mt-1">Manually / CRM Qualified</p>
         </div>
 
         <div className="glass-panel p-4 rounded-xl relative overflow-hidden">
@@ -279,10 +377,15 @@ export default function AllLeadsView({
               aria-label="Quality"
             >
               <option value="ALL">All QA Statuses</option>
-              <option value="QUALIFIED">Qualified</option>
-              <option value="NEEDS_REVIEW">Needs Review</option>
               <option value="Pending QA">Pending QA</option>
-              <option value="REJECTED">Rejected</option>
+              <option value="TBD">TBD</option>
+              <option value="In Progress">In Progress</option>
+              <option value="Qualified">Qualified</option>
+              <option value="Disqualified">Disqualified</option>
+              <option value="Rework Needed">Rework Needed</option>
+              <option value="Reopened">Reopened</option>
+              <option value="Rectified">Rectified</option>
+              <option value="Duplicate/Supp">Duplicate/Supp</option>
             </select>
 
             <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className={filterClass} aria-label="Pipeline status">
@@ -378,18 +481,118 @@ export default function AllLeadsView({
         <div className="overflow-x-auto">
           <table className="lead-table w-full min-w-[54rem] table-fixed border-collapse text-left text-xs">
             <colgroup>
-              <col className="w-12" />
+              <col className="w-16" />
               <col className="w-[6.5rem]" />
               <col />
               <col />
               <col />
-              <col className="w-[9rem]" />
+              <col className="w-[10.5rem]" />
               <col className="w-[7.5rem]" />
               <col className="w-[11rem]" />
             </colgroup>
+            {selectedIds.length > 0 && (
+              <caption className="px-4 py-2 text-left bg-slate-950/60 border-b border-slate-800/40">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-semibold text-slate-300">{selectedIds.length} selected</span>
+                  <button
+                    type="button"
+                    className="btn-secondary inline-flex items-center gap-1.5"
+                    disabled={!!bulkReprocessing || selectedReprocessableJobs.length === 0}
+                    onClick={() => void handleBulkReprocess()}
+                    title={
+                      selectedReprocessableJobs.length === 0
+                        ? 'Select leads with a raw transcript to re-run AI edit'
+                        : `Re-run AI edit on ${selectedReprocessableJobs.length} selected lead(s) with raw transcripts`
+                    }
+                  >
+                    {bulkReprocessing ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                    )}
+                    <span>
+                      {bulkReprocessing
+                        ? `Re-running AI Edit (${bulkReprocessing.done}/${bulkReprocessing.total})...`
+                        : `Re-run AI Edit (${selectedReprocessableJobs.length})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary inline-flex items-center gap-1.5"
+                    onClick={() => handleExportCsv(true)}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="action-btn action-delete action-compact"
+                    onClick={() => {
+                      const ids = [...selectedIds];
+                      const count = ids.length;
+                      void (async () => {
+                        const accepted = await popup.confirm({
+                          title: 'Delete selected leads',
+                          message: `Delete ${count} selected lead${count === 1 ? '' : 's'}? They leave the queue and All Leads, and the pipeline will not pick them up again.`,
+                          confirmLabel: 'Delete',
+                          tone: 'danger',
+                        });
+                        if (!accepted) return;
+                        try {
+                          const res = await fetch('/api/leads/delete', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ ids }),
+                          });
+                          const data = await res.json();
+                          if (!data.success) {
+                            await popup.message({
+                              title: 'Could not delete',
+                              message: data.error || 'These leads could not be deleted.',
+                              tone: 'warning',
+                            });
+                            return;
+                          }
+                          setSelectedIds([]);
+                          onDeleted?.();
+                          await popup.message({
+                            title: 'Leads deleted',
+                            message: `${data.deleted.length} lead${data.deleted.length === 1 ? '' : 's'} deleted.`,
+                            tone: 'success',
+                          });
+                        } catch (err: unknown) {
+                          await popup.message({
+                            title: 'Could not delete',
+                            message: err instanceof Error ? err.message : 'These leads could not be deleted.',
+                            tone: 'warning',
+                          });
+                        }
+                      })();
+                    }}
+                  >
+                    Delete selected
+                  </button>
+                </div>
+              </caption>
+            )}
             <thead className="bg-slate-900/60 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800/40">
               <tr>
-                <th className="py-3 px-2 text-center">SR</th>
+                <th className="py-3 px-2 text-center">
+                  <label className="inline-flex items-center justify-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      ref={(element) => {
+                        if (element) element.indeterminate = somePageSelected && !allPageSelected;
+                      }}
+                      onChange={toggleSelectAll}
+                      disabled={jobs.length === 0}
+                      aria-label="Select all leads on this page"
+                      title="Select all"
+                    />
+                    <span>SR</span>
+                  </label>
+                </th>
                 <th className="py-3 px-3">CREATED</th>
                 <th className="py-3 px-3">LEAD</th>
                 <th className="py-3 px-3">COMPANY</th>
@@ -423,7 +626,21 @@ export default function AllLeadsView({
                   return (
                     <tr key={job.id} className="hover:bg-indigo-500/10 transition-all">
                       {/* SR NO. */}
-                      <td className="px-2 py-2 text-center align-middle font-bold font-mono text-slate-400">{srNo}</td>
+                      <td className="px-2 py-2 text-center align-middle font-bold font-mono text-slate-400">
+                        <label className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(job.id)}
+                            onChange={() =>
+                              setSelectedIds((current) =>
+                                current.includes(job.id) ? current.filter((id) => id !== job.id) : [...current, job.id]
+                              )
+                            }
+                            aria-label={`Select ${lead?.companyName || srNo}`}
+                          />
+                          {srNo}
+                        </label>
+                      </td>
 
                       {/* CREATED DATE */}
                       <td className="whitespace-nowrap px-3 py-2 align-middle">
@@ -468,49 +685,73 @@ export default function AllLeadsView({
                         )}
                       </td>
 
-                      {/* TRANSCRIPT STATUS */}
+                      {/* TRANSCRIPT STATUS & PROMPT VERSION */}
                       <td className="px-3 py-2 align-middle">
-                        {job.verifiedTranscript ? (
-                          <div className="flex flex-col gap-0.5">
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 w-fit">
-                              <Sparkles className="w-3 h-3 text-emerald-400 shrink-0" />
-                              Verified
+                        <div className="flex flex-col gap-1">
+                          {job.verifiedTranscript ? (
+                            <>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 w-fit">
+                                <Sparkles className="w-3 h-3 text-emerald-400 shrink-0" />
+                                Verified
+                              </span>
+                              {job.verificationResult?.hasAssetMismatch && (
+                                <span className="text-[10px] font-bold text-rose-300 flex items-center gap-0.5">
+                                  ⚠️ Asset Mismatch
+                                </span>
+                              )}
+                              {job.verificationResult?.hasCorrections && (
+                                <span className="text-[10px] text-slate-400">
+                                  {job.verificationResult.corrections.length} corrected
+                                </span>
+                              )}
+                            </>
+                          ) : job.editedTranscript ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30 w-fit">
+                              <Sparkles className="w-3 h-3 text-blue-400 shrink-0" />
+                              AI Edited
                             </span>
-                            {job.verificationResult?.hasAssetMismatch && (
-                              <span className="text-[10px] font-bold text-rose-300 flex items-center gap-0.5">
-                                ⚠️ Asset Mismatch
+                          ) : job.rawTranscript ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 w-fit">
+                              <FileText className="w-3 h-3 text-indigo-400 shrink-0" />
+                              Raw STT
+                            </span>
+                          ) : ['TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING'].includes(job.status) ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 w-fit">
+                              <Clock className="w-3 h-3 text-amber-400 shrink-0 animate-spin" />
+                              Generating
+                            </span>
+                          ) : job.status === 'FAILED' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30 w-fit">
+                              Failed
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-400 border border-slate-700/50 w-fit">
+                              Not Generated
+                            </span>
+                          )}
+
+                          {job.promptVersionUsed && (() => {
+                            const currentClientVersion = getClientCurrentPromptVersion(job, clients);
+                            const outdated = isPromptVersionOutdated(job.promptVersionUsed, currentClientVersion);
+                            const shortVer = formatCompactPromptVersion(job.promptVersionUsed);
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border w-fit ${
+                                  outdated
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                    : 'bg-slate-800/90 text-slate-300 border-slate-700'
+                                }`}
+                                title={
+                                  outdated
+                                    ? `${job.promptVersionUsed} (Outdated — client is now on v${currentClientVersion})`
+                                    : `Prompt version: ${job.promptVersionUsed}`
+                                }
+                              >
+                                {shortVer}{outdated ? ' • Outdated' : ''}
                               </span>
-                            )}
-                            {job.verificationResult?.hasCorrections && (
-                              <span className="text-[10px] text-slate-400">
-                                {job.verificationResult.corrections.length} corrected
-                              </span>
-                            )}
-                          </div>
-                        ) : job.editedTranscript ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30 w-fit">
-                            <Sparkles className="w-3 h-3 text-blue-400 shrink-0" />
-                            AI Edited
-                          </span>
-                        ) : job.rawTranscript ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 w-fit">
-                            <FileText className="w-3 h-3 text-indigo-400 shrink-0" />
-                            Raw STT
-                          </span>
-                        ) : ['TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING', 'QA_EVALUATING'].includes(job.status) ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 w-fit">
-                            <Clock className="w-3 h-3 text-amber-400 shrink-0 animate-spin" />
-                            Generating
-                          </span>
-                        ) : job.status === 'FAILED' ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30 w-fit">
-                            Failed
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-400 border border-slate-700/50 w-fit">
-                            Not Generated
-                          </span>
-                        )}
+                            );
+                          })()}
+                        </div>
                       </td>
 
                       {/* QUALITY BADGE */}
@@ -538,7 +779,7 @@ export default function AllLeadsView({
                   <td colSpan={8} className="py-4">
                     <EmptyState
                       icon={<FilterX className="w-8 h-8 text-slate-500" />}
-                      title="No leads matching criteria"
+                      title="No matching leads"
                       description="No lead records match your search filters. Try clearing search filters or sync CRM leads."
                     />
                   </td>

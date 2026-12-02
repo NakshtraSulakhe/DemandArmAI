@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Plus,
   Shield,
@@ -20,8 +20,15 @@ import {
   Sliders,
   Terminal,
   Check,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
-import { ClientConfig, CampaignConfig, ClientPromptVersion } from '../../lib/types';
+import { ClientConfig, CampaignConfig, ClientPromptVersion, CrmLeadItem, ProcessingJobItem } from '../../lib/types';
+import {
+  PromptBuilder,
+  DEFAULT_PREVIEW_LEAD,
+  DEFAULT_SAMPLE_RAW_TRANSCRIPT,
+} from '../../lib/ai/promptBuilder';
 import { usePopup } from './ui/Popup';
 
 interface ClientsViewProps {
@@ -38,7 +45,6 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [globalPrompt, setGlobalPrompt] = useState('');
-  const [qualificationCriteria, setQualificationCriteria] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [allowClientPromptFallback, setAllowClientPromptFallback] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -54,25 +60,59 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
   const [isSavingPrompt, setIsSavingPrompt] = useState(false);
 
   // Test Prompt Tool State
-  const [testSampleTranscript, setTestSampleTranscript] = useState(
-    `[Prospect Sarah - Austin Neurosurgical]: Hello, we are searching for an enterprise medical billing solution. We have 15 coordinator seats and must go live within 4 months.
-[Sales Agent Mark]: Excellent. Does your budget support our $40k annual tier?
-[Prospect Sarah]: Yes, budget is locked at $45k max, but Epic EHR integration is mandatory for us.`
-  );
+  const [testSampleTranscript, setTestSampleTranscript] = useState(DEFAULT_SAMPLE_RAW_TRANSCRIPT);
   const [testEffectivePrompt, setTestEffectivePrompt] = useState('');
   const [testPreviewOutput, setTestPreviewOutput] = useState('');
+  const [testIncludeVerification, setTestIncludeVerification] = useState(true);
+  const [showAssembledPrompt, setShowAssembledPrompt] = useState(false);
   const [isTestingPrompt, setIsTestingPrompt] = useState(false);
+  const [clientRealLeads, setClientRealLeads] = useState<ProcessingJobItem[]>([]);
+  const [isLoadingRealLeads, setIsLoadingRealLeads] = useState(false);
+  const [selectedRealLeadId, setSelectedRealLeadId] = useState('');
+  const [testLeadContext, setTestLeadContext] = useState<CrmLeadItem | null>(null);
+
+  useEffect(() => {
+    if (!selectedClient || detailTab !== 'test') return;
+    let cancelled = false;
+    setIsLoadingRealLeads(true);
+    fetch(`/api/leads?clientCode=${encodeURIComponent(selectedClient.code)}&transcriptStatus=Raw&limit=50`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled) return;
+        const jobsList: ProcessingJobItem[] = Array.isArray(data?.jobs) ? data.jobs : [];
+        const withRaw = jobsList.filter((j) => Boolean(j.rawTranscript?.fullText?.trim()));
+        setClientRealLeads(withRaw);
+      })
+      .catch(() => {
+        if (!cancelled) setClientRealLeads([]);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingRealLeads(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedClient?.code, detailTab]);
+
+  const handleSelectRealLead = (jobId: string) => {
+    setSelectedRealLeadId(jobId);
+    if (!jobId) {
+      setTestLeadContext(null);
+      setTestSampleTranscript(DEFAULT_SAMPLE_RAW_TRANSCRIPT);
+      return;
+    }
+    const match = clientRealLeads.find((j) => j.id === jobId);
+    if (match) {
+      setTestSampleTranscript(match.rawTranscript?.fullText || DEFAULT_SAMPLE_RAW_TRANSCRIPT);
+      setTestLeadContext(match.lead || null);
+    }
+  };
 
   const handleOpenCreate = () => {
     setEditingClient(null);
     setName('');
     setCode('');
-    setGlobalPrompt(
-      `You are an expert sales call transcript editor. Format speaker turns clearly with [Speaker Name - Role], remove filler words like "um" and "uh" without altering factual customer commitments, pricing, or timelines.`
-    );
-    setQualificationCriteria(
-      `1. Prospect decision maker confirmed.\n2. Key software requirements identified.\n3. Implementation timeline within 6 months.\n4. Next step demo scheduled.`
-    );
+    setGlobalPrompt('');
     setIsActive(true);
     setAllowClientPromptFallback(true);
     setIsModalOpen(true);
@@ -83,7 +123,6 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
     setName(client.name);
     setCode(client.code);
     setGlobalPrompt(client.globalPrompt || '');
-    setQualificationCriteria(client.qualificationCriteria || '');
     setIsActive(client.isActive);
     setAllowClientPromptFallback(client.allowClientPromptFallback ?? true);
     setIsModalOpen(true);
@@ -95,6 +134,10 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
     setDetailTab('overview');
     setTestEffectivePrompt('');
     setTestPreviewOutput('');
+    setSelectedRealLeadId('');
+    setTestLeadContext(null);
+    setClientRealLeads([]);
+    setTestSampleTranscript(DEFAULT_SAMPLE_RAW_TRANSCRIPT);
   };
 
   const handleSubmitClient = async (e: React.FormEvent) => {
@@ -107,7 +150,6 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
         name: name.trim(),
         code: cleanCode,
         globalPrompt,
-        qualificationCriteria,
         isActive,
         allowClientPromptFallback,
       };
@@ -144,6 +186,7 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: selectedClient.id,
+          name: selectedClient.name,
           code: selectedClient.code,
           globalPrompt: promptInput,
         }),
@@ -172,8 +215,11 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           clientCode: selectedClient.code,
+          campaignCode: testLeadContext?.campaignCode || undefined,
           promptText: promptInput || selectedClient.globalPrompt,
           sampleTranscript: testSampleTranscript,
+          lead: testLeadContext || undefined,
+          includeVerification: testIncludeVerification,
         }),
       });
       const data = await res.json();
@@ -269,12 +315,21 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: client.id,
+          name: client.name,
           code: client.code,
+          globalPrompt: client.globalPrompt,
           isActive: !client.isActive,
         }),
       });
-      if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
         onRefresh();
+      } else {
+        await popup.message({
+          title: 'Could not update client',
+          message: data.error || 'Failed to update client status.',
+          tone: 'warning',
+        });
       }
     } catch (e: any) {
       await popup.message({ title: 'Could not update client', message: e.message, tone: 'warning' });
@@ -291,7 +346,7 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
             Dynamic Client & Prompt Management
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Configure dynamic client codes, versioned AI transcript editing prompts, and qualification rules.
+            Configure dynamic client codes and versioned AI transcript editing prompts.
           </p>
         </div>
 
@@ -470,9 +525,9 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
                   Transcript Editing AI Prompt <span className="text-rose-400">*</span>
                 </label>
                 <textarea
-                  rows={5}
+                  rows={10}
                   required
-                  placeholder="Define the AI transcript editing rules for this client..."
+                  placeholder="Enter this client's custom AI transcript editing instructions (output format, speaker formatting, tone, pitch/email/timeline guidelines)..."
                   value={globalPrompt}
                   onChange={(e) => setGlobalPrompt(e.target.value)}
                   className="prompt-editor w-full px-3 py-2 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
@@ -480,19 +535,6 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
                 <p className="mt-1 text-[11px] text-slate-500">
                   {globalPrompt.length} characters · ~{Math.max(1, Math.ceil(globalPrompt.length / 4))} tokens
                 </p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  QA Qualification Instructions / Criteria
-                </label>
-                <textarea
-                  rows={3}
-                  placeholder="Define qualification checklist rules for call evidence scoring..."
-                  value={qualificationCriteria}
-                  onChange={(e) => setQualificationCriteria(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 leading-relaxed focus:outline-none focus:border-blue-500"
-                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-800/80">
@@ -696,13 +738,6 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
                       {selectedClient.globalPrompt || 'No global transcript editing prompt configured.'}
                     </p>
                   </div>
-
-                  <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-2">
-                    <h4 className="font-bold text-slate-200 uppercase tracking-wider">Qualification Checklist Instructions</h4>
-                    <p className="text-slate-300 whitespace-pre-wrap font-sans leading-relaxed">
-                      {selectedClient.qualificationCriteria || 'No specific QA qualification rules specified.'}
-                    </p>
-                  </div>
                 </div>
               )}
 
@@ -838,14 +873,94 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
                       </p>
                     </div>
 
-                    <button
-                      onClick={handleRunPromptTest}
-                      disabled={isTestingPrompt}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition-all disabled:opacity-50 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Play className={`w-3.5 h-3.5 ${isTestingPrompt ? 'animate-spin' : ''}`} />
-                      <span>{isTestingPrompt ? 'Running AI Test...' : 'Run Test Prompt Preview'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={testIncludeVerification}
+                          onChange={(e) => setTestIncludeVerification(e.target.checked)}
+                          className="rounded bg-slate-950 border-slate-700 text-emerald-500 focus:ring-0"
+                        />
+                        <span>Include Layer 3 CRM Verification</span>
+                      </label>
+                      <button
+                        onClick={handleRunPromptTest}
+                        disabled={isTestingPrompt || !(promptInput || selectedClient.globalPrompt || '').trim()}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition-all disabled:opacity-50 flex items-center gap-2 cursor-pointer"
+                      >
+                        <Play className={`w-3.5 h-3.5 ${isTestingPrompt ? 'animate-spin' : ''}`} />
+                        <span>{isTestingPrompt ? 'Running AI Test...' : 'Run Test Prompt Preview'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Load Real Lead Selector & CRM Context Strip */}
+                  <div className="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <label className="text-slate-300 font-semibold flex items-center gap-1.5">
+                        <FileText className="w-3.5 h-3.5 text-blue-400" />
+                        <span>Load Real Lead ({selectedClient.code}):</span>
+                      </label>
+                      <select
+                        value={selectedRealLeadId}
+                        onChange={(e) => handleSelectRealLead(e.target.value)}
+                        disabled={isLoadingRealLeads}
+                        className="sm:w-96 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="">
+                          {isLoadingRealLeads
+                            ? 'Loading client leads with raw transcripts...'
+                            : `Sample Demo Lead (${DEFAULT_PREVIEW_LEAD.contactName} · ${DEFAULT_PREVIEW_LEAD.companyName})`}
+                        </option>
+                        {clientRealLeads.map((job) => (
+                          <option key={job.id} value={job.id}>
+                            {job.leadRef} — {job.lead?.contactName || 'Unknown'} ({job.lead?.companyName || 'Company'})
+                            {job.lead?.campaignCode ? ` [${job.lead.campaignCode}]` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {(() => {
+                      const activeLead = testLeadContext || DEFAULT_PREVIEW_LEAD;
+                      const isReal = Boolean(testLeadContext);
+                      return (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold border ${
+                              isReal
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-slate-800 text-slate-300 border-slate-700'
+                            }`}
+                          >
+                            {isReal ? 'Real CRM Lead' : 'Sample Preview Context'}
+                          </span>
+                          <span>
+                            Contact: <strong className="text-slate-200">{activeLead.contactName || 'N/A'}</strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Company: <strong className="text-slate-200">{activeLead.companyName || 'N/A'}</strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Title: <strong className="text-slate-200">{activeLead.jobTitle || 'N/A'}</strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Email: <strong className="text-blue-300 font-mono">{activeLead.email || 'N/A'}</strong>
+                          </span>
+                          {activeLead.campaignCode && (
+                            <>
+                              <span>·</span>
+                              <span>
+                                Campaign: <strong className="text-purple-300 font-mono">{activeLead.campaignCode}</strong>
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -867,14 +982,68 @@ export default function ClientsView({ clients, onRefresh, onSyncCrm }: ClientsVi
                     </div>
                   </div>
 
-                  {testEffectivePrompt && (
-                    <div className="mt-4 p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                      <h5 className="font-bold text-slate-300 uppercase tracking-wider text-[11px]">Assembled Effective Prompt Instruction:</h5>
-                      <pre className="p-3 rounded-lg bg-slate-900 text-slate-400 font-mono text-[10px] whitespace-pre-wrap max-h-48 overflow-y-auto">
-                        {testEffectivePrompt}
-                      </pre>
-                    </div>
-                  )}
+                  {/* Collapsible Assembled Prompt Debug Panel */}
+                  {(() => {
+                    const activePromptText = (promptInput || selectedClient.globalPrompt || '').trim();
+                    const activeLead = testLeadContext || {
+                      ...DEFAULT_PREVIEW_LEAD,
+                      clientCode: selectedClient.code,
+                    };
+                    const activeCampaign = activeLead.campaignCode
+                      ? selectedClient.campaigns?.find(
+                          (cmp) => cmp.code.toUpperCase() === activeLead.campaignCode.toUpperCase()
+                        )
+                      : undefined;
+                    let liveAssembledPrompt = testEffectivePrompt;
+                    if (!liveAssembledPrompt && activePromptText) {
+                      try {
+                        liveAssembledPrompt = PromptBuilder.buildPrompt({
+                          client: selectedClient,
+                          campaign: activeCampaign,
+                          lead: activeLead,
+                          customClientPrompt: activePromptText,
+                          rawTranscript: {
+                            fullText: testSampleTranscript || DEFAULT_SAMPLE_RAW_TRANSCRIPT,
+                            utterances: [],
+                            confidence: 1,
+                            languageCode: 'en-US',
+                            durationSeconds: 120,
+                          },
+                        }).finalPrompt;
+                      } catch {
+                        liveAssembledPrompt = '';
+                      }
+                    }
+
+                    return (
+                      <div className="mt-4 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setShowAssembledPrompt((prev) => !prev)}
+                          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-slate-900/60 transition-colors cursor-pointer"
+                        >
+                          <span className="font-bold text-slate-300 uppercase tracking-wider text-[11px] flex items-center gap-2">
+                            {showAssembledPrompt ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-blue-400" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                            )}
+                            View Assembled Prompt Sent to Gemini
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-500">
+                            {testEffectivePrompt ? 'Last Test Run' : 'Live Preview'} · {liveAssembledPrompt.length} chars
+                          </span>
+                        </button>
+                        {showAssembledPrompt && (
+                          <div className="px-4 pb-4 border-t border-slate-800/80 pt-3">
+                            <pre className="p-3 rounded-lg bg-slate-900 text-slate-300 font-mono text-[10px] whitespace-pre-wrap max-h-72 overflow-y-auto leading-relaxed">
+                              {liveAssembledPrompt || 'Configure a client transcript editing prompt above to inspect the assembled prompt.'}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>

@@ -17,38 +17,39 @@ export async function POST(req: Request) {
       );
     }
 
-    // 1. Try finding user in dbStore memory/local cache
-    let user = dbStore.getUserByUsername(username);
-
-    // 2. If not found in cache, query MySQL database directly
-    if (!user) {
-      try {
-        const norm = username.toLowerCase();
-        const dbUser = await prisma.user.findFirst({
-          where: {
-            OR: [
-              { username: norm },
-              { email: norm },
-            ],
-          },
-        });
-        if (dbUser) {
-          user = {
-            id: dbUser.id,
-            username: dbUser.username,
-            name: dbUser.name,
-            email: dbUser.email || undefined,
-            passwordHash: dbUser.passwordHash,
-            salt: dbUser.salt,
-            role: dbUser.role as UserRole,
-            createdAt: dbUser.createdAt.toISOString(),
-            updatedAt: dbUser.updatedAt.toISOString(),
-          };
-          dbStore.upsertUser(user);
-        }
-      } catch {
-        // Database offline or query error
+    // 1. Query MySQL database first so direct DB updates/seeds take effect immediately
+    let user = undefined as ReturnType<typeof dbStore.getUserByUsername>;
+    try {
+      const norm = username.toLowerCase();
+      const dbUser = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { username: norm },
+            { email: norm },
+          ],
+        },
+      });
+      if (dbUser) {
+        user = {
+          id: dbUser.id,
+          username: dbUser.username,
+          name: dbUser.name,
+          email: dbUser.email || undefined,
+          passwordHash: dbUser.passwordHash,
+          salt: dbUser.salt,
+          role: dbUser.role as UserRole,
+          createdAt: dbUser.createdAt.toISOString(),
+          updatedAt: dbUser.updatedAt.toISOString(),
+        };
+        dbStore.upsertUser(user);
       }
+    } catch {
+      // Database offline or query error; fall back to local store below
+    }
+
+    // 2. Fallback to dbStore memory/local cache if DB is unavailable or user is local-only
+    if (!user) {
+      user = dbStore.getUserByUsername(username);
     }
 
     if (!user) {
@@ -82,10 +83,13 @@ export async function POST(req: Request) {
       user: sessionUser,
     });
 
+    const forwardedProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+    const isHttps = forwardedProto === 'https' || req.url.startsWith('https://');
+
     response.cookies.set('qa_session', token, {
       httpOnly: true,
       sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
+      secure: isHttps,
       path: '/',
       maxAge: 60 * 60 * 24 * 14, // 14 days
     });

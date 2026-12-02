@@ -3,12 +3,10 @@
 import React, { useState } from 'react';
 import {
   X,
-  Play,
   RotateCcw,
   CheckCircle2,
   AlertTriangle,
   XCircle,
-  Clock,
   FileText,
   Sparkles,
   ShieldCheck,
@@ -19,19 +17,17 @@ import {
   History,
   Volume2,
   Download,
-  Music,
-  ExternalLink,
-  Layers,
-  Columns2,
   Maximize2,
   Minimize2,
-  Ban,
-  MessageSquareQuote,
-  Lightbulb,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Check,
+  RefreshCw,
 } from 'lucide-react';
 import { ProcessingJobItem, CrmRecordingItem } from '../../lib/types';
+import { isJobManuallyEdited } from '../../lib/utils/transcriptHelpers';
 import CallAudioPlayer from './ui/CallAudioPlayer';
-import { coachingFromScore } from '../../lib/qa/agentCoaching';
 
 function escapeRegex(str: string): string {
   return str.split('').map((c) => ('.*+?^${}()|[]\\'.includes(c) ? '\\' + c : c)).join('');
@@ -47,7 +43,10 @@ function highlightEntities(text: string, terms: string[], alertTerms: string[] =
   const uniqueAlerts = [...new Set(alertTerms.map((t) => t.trim()).filter((t) => t.length > 1))];
   if (uniqueAlerts.length) {
     const alertPattern = new RegExp('(' + uniqueAlerts.map(escapeRegex).join('|') + ')', 'gi');
-    escaped = escaped.replace(alertPattern, '<mark class="rounded bg-rose-500/30 px-1 py-0.5 text-rose-200 font-bold border border-rose-500/50" title="Campaign Asset Mismatch">$1 ⚠️</mark>');
+    escaped = escaped.replace(
+      alertPattern,
+      '<mark class="rounded bg-rose-500/30 px-1 py-0.5 text-rose-200 font-bold border border-rose-500/50" title="Campaign Asset Mismatch">$1 ⚠️</mark>'
+    );
   }
   return escaped;
 }
@@ -56,6 +55,10 @@ interface LeadDetailModalProps {
   job: ProcessingJobItem | null;
   onClose: () => void;
   onRetryJob: (jobId: string) => Promise<void>;
+  onReprocessJob?: (jobId: string) => Promise<void>;
+  onNavigateLead?: (direction: 'prev' | 'next') => void;
+  hasPrev?: boolean;
+  hasNext?: boolean;
   reviewerName: string;
   onReviewerNameChange: (name: string) => void;
   onSaveManualEdit: (jobId: string, editedTranscript: string, reviewerName: string) => Promise<void>;
@@ -71,23 +74,27 @@ export default function LeadDetailModal({
   job,
   onClose,
   onRetryJob,
+  onReprocessJob,
+  onNavigateLead,
+  hasPrev = false,
+  hasNext = false,
   reviewerName,
   onReviewerNameChange,
   onSaveManualEdit,
   onOverrideQaStatus,
 }: LeadDetailModalProps) {
-  const [activeTab, setActiveTab] = useState<'qa' | 'verified' | 'raw' | 'edited' | 'compare' | 'audit'>('qa');
+  const [activeTab, setActiveTab] = useState<'verified' | 'edited' | 'raw' | 'audit'>('verified');
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
-  const [editedText, setEditedText] = useState(job?.editedTranscript || '');
+  const [editedText, setEditedText] = useState(job?.verifiedTranscript || job?.editedTranscript || '');
   const [overrideStatus, setOverrideStatus] = useState<'QUALIFIED' | 'NEEDS_REVIEW' | 'REJECTED'>(
     (job?.manualOverrideStatus as any) || job?.qaStatus || 'NEEDS_REVIEW'
   );
   const [overrideNotes, setOverrideNotes] = useState(job?.manualOverrideNotes || '');
   const [isSubmittingOverride, setIsSubmittingOverride] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
+  const [isReprocessing, setIsReprocessing] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [copiedTranscript, setCopiedTranscript] = useState(false);
-  const [copiedFeedback, setCopiedFeedback] = useState(false);
   const [selectedRecIdx, setSelectedRecIdx] = useState(0);
   const [stretched, setStretched] = useState(true);
 
@@ -95,10 +102,8 @@ export default function LeadDetailModal({
     setStretched((current) => !current);
   };
 
-  // Sync state only when a genuinely DIFFERENT lead is opened (tracked by leadRef or id).
-  // Initialized to the opened job's key so background refetches/polling do not falsely trigger "isNewJob"
-  // and unexpectedly shift activeTab back to 'qa'!
-  const currentJobKeyRef = React.useRef<string | null>(job ? (job.leadRef || job.id) : null);
+  // Track which lead is currently open so background polling does not reset activeTab or in-progress edits.
+  const currentJobKeyRef = React.useRef<string | null>(job ? job.leadRef || job.id : null);
 
   React.useEffect(() => {
     if (job) {
@@ -107,18 +112,16 @@ export default function LeadDetailModal({
       currentJobKeyRef.current = jobKey;
 
       if (isNewJob) {
-        setEditedText(job.editedTranscript || '');
+        setEditedText(job.verifiedTranscript || job.editedTranscript || '');
         setOverrideStatus((job.manualOverrideStatus as any) || job.qaStatus || 'NEEDS_REVIEW');
         setOverrideNotes(job.manualOverrideNotes || '');
         setSelectedRecIdx(0);
         setIsEditingTranscript(false);
-        setActiveTab('qa');
+        setActiveTab('verified');
         setStretched(true);
       } else {
-        // If it's the same job being polled/updated in the background, only update editable fields if not currently editing.
-        // DO NOT reset activeTab so the user stays on Verified, Edited, or whichever tab they selected!
         if (!isEditingTranscript) {
-          setEditedText(job.editedTranscript || '');
+          setEditedText(job.verifiedTranscript || job.editedTranscript || '');
         }
         setOverrideStatus((job.manualOverrideStatus as any) || job.qaStatus || 'NEEDS_REVIEW');
       }
@@ -140,8 +143,11 @@ export default function LeadDetailModal({
 
   if (!job) return null;
 
+  const finalTranscriptText = job.verifiedTranscript || job.editedTranscript || '';
+  const manuallyEdited = isJobManuallyEdited(job);
+
   const handleCopyTranscript = () => {
-    const textToCopy = job?.verifiedTranscript || job?.editedTranscript;
+    const textToCopy = job.verifiedTranscript || job.editedTranscript;
     if (textToCopy) {
       navigator.clipboard.writeText(textToCopy);
       setCopiedTranscript(true);
@@ -149,42 +155,24 @@ export default function LeadDetailModal({
     }
   };
 
-  const handleCopyFeedback = () => {
-    if (!job) return;
-    const coaching = coachingFromScore(job.qaResultJson);
-    const feedbackText = coaching
-      ? [
-          coaching.summary,
-          '',
-          'Avoid',
-          ...coaching.avoid.map((line) => `- ${line}`),
-          '',
-          'Say this instead',
-          ...coaching.sayInstead.map((line) => `- ${line}`),
-          '',
-          'How to improve the next call',
-          ...coaching.improve.map((line) => `- ${line}`),
-        ].join('\n')
-      : job.manualOverrideNotes ||
-        `QA Status: ${job.manualOverrideStatus || job.qaStatus || 'Not scored'}\nOverall Score: ${job.qaResultJson?.overallScore ?? 'Not scored'}`;
-    navigator.clipboard.writeText(feedbackText);
-    setCopiedFeedback(true);
-    setTimeout(() => setCopiedFeedback(false), 2000);
-  };
-
   // Selected recording selector
   const recordingsList: CrmRecordingItem[] = job?.lead?.recordings?.length
     ? job.lead.recordings
     : job?.lead?.recordingUrl
-    ? [{ id: '1', lead_id: job.lead.id, file_path: '', uploaded_at: '', url: job.lead.recordingUrl, download_url: job.lead.recordingUrl }]
-    : [];
+      ? [
+          {
+            id: '1',
+            lead_id: job.lead.id,
+            file_path: '',
+            uploaded_at: '',
+            url: job.lead.recordingUrl,
+            download_url: job.lead.recordingUrl,
+          },
+        ]
+      : [];
 
   const currentRec = recordingsList[selectedRecIdx] || null;
-
-  const audioStreamUrl = currentRec
-    ? `/api/crm/proxy-audio?url=${encodeURIComponent(currentRec.url)}`
-    : '';
-
+  const audioStreamUrl = currentRec ? `/api/crm/proxy-audio?url=${encodeURIComponent(currentRec.url)}` : '';
   const effectiveQaStatus = job?.manualOverrideStatus || job?.qaStatus || 'NEEDS_REVIEW';
 
   const handleRetry = async () => {
@@ -194,6 +182,17 @@ export default function LeadDetailModal({
       await onRetryJob(job.id);
     } finally {
       setIsRetrying(false);
+    }
+  };
+
+  const handleReprocess = async () => {
+    if (!job || !onReprocessJob || !job.rawTranscript) return;
+    setIsReprocessing(true);
+    try {
+      await onReprocessJob(job.id);
+      setIsEditingTranscript(false);
+    } finally {
+      setIsReprocessing(false);
     }
   };
 
@@ -219,6 +218,11 @@ export default function LeadDetailModal({
     }
   };
 
+  const startManualEdit = () => {
+    setEditedText(job.verifiedTranscript || job.editedTranscript || '');
+    setIsEditingTranscript(true);
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-slate-950/80 backdrop-blur-md overflow-y-auto"
@@ -228,15 +232,19 @@ export default function LeadDetailModal({
         }
       }}
     >
-      <div className={`relative bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col ${stretched ? 'h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-none' : 'w-full max-w-5xl max-h-[92vh]'}`}>
+      <div
+        className={`relative bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col ${
+          stretched ? 'h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-none' : 'w-full max-w-5xl max-h-[92vh]'
+        }`}
+      >
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-900/90">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-slate-800 bg-slate-900/90">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-lg bg-blue-600/20 text-blue-400 border border-blue-500/20">
               <FileText className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <h2 className="text-lg font-bold text-slate-100">{job.leadRef}</h2>
                 <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-800 text-slate-300 border border-slate-700">
                   {job.lead?.companyName || 'CRM Lead'}
@@ -273,15 +281,44 @@ export default function LeadDetailModal({
                 {' · '}
                 Client Code: <strong className="text-slate-200">{job.lead?.clientCode}</strong> | Campaign Code:{' '}
                 <strong className="text-slate-200">{job.lead?.campaignCode}</strong>
-                {job.lead?.agentName && <span> | Agent: <strong className="text-slate-200">{job.lead.agentName}</strong></span>}
+                {job.lead?.agentName && (
+                  <span>
+                    {' '}
+                    | Agent: <strong className="text-slate-200">{job.lead.agentName}</strong>
+                  </span>
+                )}
               </p>
-              {job.stepError && (
-                <p className="text-xs text-amber-300 mt-1">{job.stepError}</p>
-              )}
+              {job.stepError && <p className="text-xs text-amber-300 mt-1">{job.stepError}</p>}
             </div>
           </div>
 
           <div className="flex items-center gap-2">
+            {onNavigateLead && (
+              <div className="flex items-center rounded-lg border border-slate-700 bg-slate-800/80 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => onNavigateLead('prev')}
+                  disabled={!hasPrev}
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
+                  title="Previous lead"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Prev</span>
+                </button>
+                <span className="h-4 w-px bg-slate-700" />
+                <button
+                  type="button"
+                  onClick={() => onNavigateLead('next')}
+                  disabled={!hasNext}
+                  className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
+                  title="Next lead"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={toggleStretch}
@@ -303,6 +340,7 @@ export default function LeadDetailModal({
             <button
               onClick={onClose}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              aria-label="Close modal"
             >
               <X className="w-5 h-5" />
             </button>
@@ -310,24 +348,24 @@ export default function LeadDetailModal({
         </div>
 
         {/* Lead Summary Bar & Audio Player */}
-        <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800/80 grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="px-6 py-3.5 bg-slate-950/60 border-b border-slate-800/80 grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="flex items-center gap-3">
             <User className="w-4 h-4 text-blue-400 shrink-0" />
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-slate-400">Contact Person</div>
-              <div className="text-xs font-semibold text-slate-200">
+              <div className="text-xs font-semibold text-slate-200 truncate">
                 {job.lead?.contactName} ({job.lead?.jobTitle || 'Executive'})
               </div>
-              {job.lead?.email && <div className="text-[10px] text-slate-500">{job.lead.email}</div>}
+              {job.lead?.email && <div className="text-[10px] text-slate-500 truncate">{job.lead.email}</div>}
             </div>
           </div>
 
           <div className="flex items-center gap-3">
             <Building className="w-4 h-4 text-purple-400 shrink-0" />
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-slate-400">Target Company</div>
-              <div className="text-xs font-semibold text-slate-200">{job.lead?.companyName}</div>
-              <div className="text-[10px] text-slate-500">
+              <div className="text-xs font-semibold text-slate-200 truncate">{job.lead?.companyName}</div>
+              <div className="text-[10px] text-slate-500 truncate">
                 {job.lead?.industry ? `${job.lead.industry} • ` : ''}
                 {job.lead?.companySize || ''}
               </div>
@@ -382,31 +420,71 @@ export default function LeadDetailModal({
           </div>
         </div>
 
-        {/* Modal Navigation Tabs */}
+        {/* Compact Single-Row Manual QA Decision Bar */}
+        <div className="px-6 py-2.5 bg-slate-950/80 border-b border-slate-800/80 flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">QA Decision:</span>
+          <input
+            type="text"
+            placeholder="Reviewer name"
+            value={reviewerName}
+            onChange={(e) => onReviewerNameChange(e.target.value)}
+            className="w-36 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
+          />
+          <div className="flex items-center gap-1 rounded-lg bg-slate-900/90 p-0.5 border border-slate-800">
+            {(
+              [
+                ['QUALIFIED', 'Qualified', 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'],
+                ['NEEDS_REVIEW', 'Needs Review', 'bg-amber-500/20 text-amber-200 border-amber-400/40'],
+                ['REJECTED', 'Rejected', 'bg-rose-500/20 text-rose-300 border-rose-400/40'],
+              ] as const
+            ).map(([value, label, tone]) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setOverrideStatus(value)}
+                className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                  overrideStatus === value ? tone : 'border-transparent text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            placeholder="Optional decision note"
+            value={overrideNotes}
+            onChange={(e) => setOverrideNotes(e.target.value)}
+            className="flex-1 min-w-[160px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
+          />
+          <button
+            type="button"
+            onClick={handleApplyOverride}
+            disabled={isSubmittingOverride || !reviewerName.trim()}
+            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow disabled:opacity-40 transition-all cursor-pointer"
+          >
+            {isSubmittingOverride ? 'Saving...' : 'Save decision'}
+          </button>
+        </div>
+
+        {/* Modal Navigation Tabs (4 streamlined tabs: Verified, AI-Edited, Raw, Audit) */}
         <div className="flex border-b border-slate-800 bg-slate-900/60 px-6">
           <button
-            onClick={() => setActiveTab('qa')}
-            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all ${
-              activeTab === 'qa'
-                ? 'border-blue-500 text-blue-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" />
-            QA Qualification Criteria & Evidence
-          </button>
-
-          <button
+            type="button"
             onClick={() => setActiveTab('verified')}
-            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all ${
+            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all cursor-pointer ${
               activeTab === 'verified'
                 ? 'border-emerald-500 text-emerald-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            Verified Transcript (CRM Cross-Check)
-            {job.verificationResult?.hasAssetMismatch ? (
+            Verified Transcript
+            {manuallyEdited ? (
+              <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 border border-amber-500/30">
+                Manually Edited
+              </span>
+            ) : job.verificationResult?.hasAssetMismatch ? (
               <span className="rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold text-rose-300 border border-rose-500/30">
                 ⚠️ Asset Mismatch
               </span>
@@ -418,8 +496,9 @@ export default function LeadDetailModal({
           </button>
 
           <button
+            type="button"
             onClick={() => setActiveTab('edited')}
-            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all ${
+            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all cursor-pointer ${
               activeTab === 'edited'
                 ? 'border-blue-500 text-blue-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -430,299 +509,56 @@ export default function LeadDetailModal({
           </button>
 
           <button
-            onClick={() => setActiveTab('compare')}
-            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all ${
-              activeTab === 'compare'
-                ? 'border-indigo-400 text-indigo-300'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Columns2 className="w-4 h-4" />
-            Side by side
-          </button>
-
-          <button
+            type="button"
             onClick={() => setActiveTab('raw')}
-            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all ${
+            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all cursor-pointer ${
               activeTab === 'raw'
                 ? 'border-blue-500 text-blue-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
             <FileText className="w-4 h-4" />
-            Raw Speaker-Labeled STT
+            Raw Transcript
           </button>
 
           <button
+            type="button"
             onClick={() => setActiveTab('audit')}
-            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all ${
+            className={`flex items-center gap-2 py-3 px-4 text-xs font-semibold border-b-2 transition-all cursor-pointer ${
               activeTab === 'audit'
                 ? 'border-blue-500 text-blue-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
             <History className="w-4 h-4" />
-            Audit Trail Logs
+            Audit Log
           </button>
         </div>
 
         {/* Modal Content Body */}
         <div className="p-6 overflow-y-auto flex-1 space-y-6">
-          {/* TAB 1: QA QUALIFICATION */}
-          {activeTab === 'qa' && (
-            <div className="space-y-6">
-              {/* QA Summary Banner */}
-              <div className="glass-card p-4 rounded-xl flex flex-col gap-4">
-                <div className="flex items-center gap-4">
-                  <svg viewBox="0 0 72 72" className="h-16 w-16 shrink-0" aria-label={`Score ${job.qaResultJson?.overallScore ?? 0} percent`}>
-                    <circle cx="36" cy="36" r="28" fill="none" stroke="rgba(148,163,184,0.25)" strokeWidth="6" />
-                    <circle
-                      cx="36"
-                      cy="36"
-                      r="28"
-                      fill="none"
-                      stroke="url(#scoreGradient)"
-                      strokeWidth="6"
-                      strokeLinecap="round"
-                      strokeDasharray={2 * Math.PI * 28}
-                      strokeDashoffset={2 * Math.PI * 28 * (1 - (job.qaResultJson?.overallScore ?? 0) / 100)}
-                      transform="rotate(-90 36 36)"
-                    />
-                    <defs>
-                      <linearGradient id="scoreGradient" x1="0" y1="0" x2="1" y2="1">
-                        <stop offset="0%" stopColor="#6366f1" />
-                        <stop offset="100%" stopColor="#0ea5e9" />
-                      </linearGradient>
-                    </defs>
-                    <text x="36" y="40" textAnchor="middle" className="fill-slate-50 text-[13px] font-bold">
-                      {job.qaResultJson?.overallScore ?? 0}
-                    </text>
-                  </svg>
-                  <div>
-                    <h3 className="text-sm font-extrabold tracking-tight text-slate-50">Qualification score</h3>
-                    <p className="mt-1 text-xs text-slate-400">Scored against this client’s criteria and any campaign override.</p>
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      <button type="button" onClick={handleCopyTranscript} className="btn-secondary">
-                        {copiedTranscript ? 'Copied transcript' : 'Copy transcript'}
-                      </button>
-                      <button type="button" onClick={handleCopyFeedback} className="btn-secondary">
-                        {copiedFeedback ? 'Copied QA notes' : 'Copy QA notes'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid gap-2 rounded-xl border border-white/10 bg-[rgba(10,15,29,0.65)] p-2 lg:grid-cols-[auto_1fr_auto_auto]">
-                  <input
-                    type="text"
-                    placeholder="Reviewer name"
-                    value={reviewerName}
-                    onChange={(e) => onReviewerNameChange(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 focus:outline-none"
-                  />
-                  <div className="grid grid-cols-3 gap-1">
-                    {([
-                      ['QUALIFIED', 'Qualified', 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'],
-                      ['NEEDS_REVIEW', 'Needs review', 'bg-amber-500/20 text-amber-200 border-amber-400/40'],
-                      ['REJECTED', 'Rejected', 'bg-rose-500/20 text-rose-300 border-rose-400/40'],
-                    ] as const).map(([value, label, tone]) => (
-                      <button
-                        key={value}
-                        type="button"
-                        onClick={() => setOverrideStatus(value)}
-                        className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold ${
-                          overrideStatus === value ? tone : 'border-transparent text-slate-400 hover:bg-slate-800'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    type="text"
-                    placeholder="Reason for the decision"
-                    value={overrideNotes}
-                    onChange={(e) => setOverrideNotes(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 focus:outline-none"
-                  />
-                  <button
-                    onClick={handleApplyOverride}
-                    disabled={isSubmittingOverride || !reviewerName.trim()}
-                    className="btn-primary"
-                  >
-                    {isSubmittingOverride ? 'Saving...' : 'Save decision'}
-                  </button>
-                </div>
-              </div>
-
-              {(() => {
-                const coaching = coachingFromScore(job.qaResultJson);
-                if (!coaching) return null;
-                const blocks = [
-                  { title: 'Avoid on this call', items: coaching.avoid, icon: <Ban className="h-4 w-4 text-rose-300" />, tone: 'border-rose-400/30' },
-                  { title: 'Say this instead', items: coaching.sayInstead, icon: <MessageSquareQuote className="h-4 w-4 text-sky-300" />, tone: 'border-sky-400/30' },
-                  { title: 'How to improve the next call', items: coaching.improve, icon: <Lightbulb className="h-4 w-4 text-amber-300" />, tone: 'border-amber-400/30' },
-                ];
-                return (
-                  <div className="space-y-3">
-                    <div>
-                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-300">Agent coaching from this call</h4>
-                      <p className="mt-1 text-sm leading-relaxed text-slate-200">{coaching.summary}</p>
-                    </div>
-                    <div className="grid gap-3 lg:grid-cols-3">
-                      {blocks.map((block) => (
-                        <div key={block.title} className={`rounded-xl border bg-[rgba(10,15,29,0.45)] p-3 ${block.tone}`}>
-                          <div className="mb-2 flex items-center gap-2 text-xs font-bold text-slate-100">
-                            {block.icon}
-                            {block.title}
-                          </div>
-                          <ul className="space-y-2 text-xs leading-relaxed text-slate-300">
-                            {block.items.length === 0 && <li>Nothing specific from this recording.</li>}
-                            {block.items.map((item) => (
-                              <li key={item}>{item}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* Checklist Table */}
-              <div>
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">
-                  Verification Requirements Checklist
-                </h4>
-                <div className="divide-y divide-slate-800/80 border border-slate-800 rounded-xl overflow-hidden bg-slate-900/40">
-                  {job.qaResultJson?.checklist?.map((item) => (
-                    <div key={item.id} className="p-4 flex items-start justify-between gap-4">
-                      <div className="flex items-start gap-3">
-                        {item.isMet ? (
-                          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-                        ) : (
-                          <XCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-                        )}
-                        <div>
-                          <div className="text-xs font-semibold text-slate-200">{item.requirement}</div>
-                          <div className="text-xs text-slate-400 mt-1 italic">
-                            &ldquo;{item.evidence}&rdquo;
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        className={`px-2 py-0.5 text-[10px] font-bold rounded ${
-                          item.isMet
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                            : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
-                        }`}
-                      >
-                        {item.isMet ? 'PASSED' : 'MISSING'}
-                      </span>
-                    </div>
-                  )) || (
-                    <div className="p-4 text-xs text-slate-500 text-center">No checklist data available.</div>
-                  )}
-                </div>
-              </div>
-
-              {/* Review Reasons & Supporting Evidence Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="glass-card p-4 rounded-xl">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-400 mb-2">
-                    Supporting Transcript Evidence
-                  </h4>
-                  <ul className="space-y-1.5 text-xs text-slate-300">
-                    {job.qaResultJson?.supportingEvidence?.map((ev, idx) => (
-                      <li key={idx} className="flex items-start gap-2">
-                        <span className="text-emerald-400 font-bold">•</span>
-                        <span>{ev}</span>
-                      </li>
-                    )) || <li className="text-slate-500 italic">None logged.</li>}
-                  </ul>
-                </div>
-
-                <div className="glass-card p-4 rounded-xl">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400 mb-2">
-                    Review Reasons & Missing Items
-                  </h4>
-                  <ul className="space-y-1.5 text-xs text-slate-300">
-                    {job.qaResultJson?.reviewReasons?.map((rr, idx) => (
-                      <li key={idx} className="flex items-start gap-2">
-                        <span className="text-amber-400 font-bold">•</span>
-                        <span>{rr}</span>
-                      </li>
-                    ))}
-                    {job.qaResultJson?.missingRequirements?.map((mr, idx) => (
-                      <li key={`m-${idx}`} className="flex items-start gap-2">
-                        <span className="text-rose-400 font-bold">•</span>
-                        <span>Missing: {mr}</span>
-                      </li>
-                    ))}
-                    {(!job.qaResultJson?.reviewReasons?.length &&
-                      !job.qaResultJson?.missingRequirements?.length) && (
-                      <li className="text-slate-500 italic">
-                        {job.qaResultJson ? 'No review notes.' : 'This lead has not been scored yet.'}
-                      </li>
-                    )}
-                  </ul>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {activeTab === 'compare' && (
-            <div className="grid gap-4 lg:grid-cols-2">
-              <div className="rounded-xl border border-white/10 bg-[rgba(10,15,29,0.55)] p-4">
-                <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-400">Raw STT transcript</h3>
-                <div className="space-y-2">
-                  {(job.rawTranscript?.utterances || []).length === 0 && (
-                    <p className="text-xs text-slate-500">No raw transcript yet.</p>
-                  )}
-                  {job.rawTranscript?.utterances?.map((utt, idx) => (
-                    <div key={idx} className={`max-w-[90%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${idx % 2 === 0 ? 'bg-slate-800 text-slate-100' : 'ml-auto bg-indigo-500/15 text-indigo-100'}`}>
-                      <div className="mb-1 text-[10px] font-bold uppercase text-slate-400">{utt.speakerName || `Speaker ${utt.speakerTag}`}</div>
-                      {utt.transcript}
-                    </div>
-                  ))}
-                </div>
-              </div>
-              <div className="rounded-xl border border-white/10 bg-[rgba(10,15,29,0.55)] p-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    {job.verifiedTranscript ? 'Verified Transcript (Layer 3)' : 'AI Cleaned Transcript (Layer 2)'}
-                  </h3>
-                  {job.verificationResult?.hasCorrections && (
-                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                      {job.verificationResult.corrections.length} Spellings Corrected
-                    </span>
-                  )}
-                </div>
-                <div
-                  className="whitespace-pre-wrap text-xs leading-relaxed text-slate-200"
-                  dangerouslySetInnerHTML={{
-                    __html: highlightEntities(job.verifiedTranscript || job.editedTranscript || 'No verified transcript yet.', [
-                      job.lead?.contactName || '',
-                      job.lead?.companyName || '',
-                      job.lead?.jobTitle || '',
-                      job.lead?.email || '',
-                      job.lead?.country || '',
-                    ]),
-                  }}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* TAB: VERIFIED TRANSCRIPT (LAYER 3: CRM CROSS-CHECK & SPELLING CORRECTION) */}
+          {/* TAB 1: VERIFIED TRANSCRIPT (DEFAULT) */}
           {activeTab === 'verified' && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                      Layer 3: CRM Verified & Spell-Corrected Transcript
+                      Final Verified Transcript
                     </h3>
+
+                    {job.promptVersionUsed && (
+                      <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-mono font-bold text-indigo-300">
+                        Prompt: {job.promptVersionUsed}
+                      </span>
+                    )}
+
+                    {manuallyEdited && (
+                      <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                        Manually Edited
+                      </span>
+                    )}
+
                     {job.verificationResult?.hasAssetMismatch ? (
                       <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-200">
                         ⚠️ Asset Title Mismatch
@@ -747,22 +583,69 @@ export default function LeadDetailModal({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      const text = job.verifiedTranscript || job.editedTranscript;
-                      if (text) {
-                        navigator.clipboard.writeText(text);
-                        setCopiedTranscript(true);
-                        setTimeout(() => setCopiedTranscript(false), 2000);
-                      }
-                    }}
-                    disabled={!job.verifiedTranscript && !job.editedTranscript}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-600/20 px-3 py-1.5 text-xs font-semibold text-emerald-400 transition-all hover:bg-emerald-600 hover:text-white disabled:opacity-40"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>{copiedTranscript ? 'Copied Verified!' : 'Copy Verified Transcript'}</span>
-                  </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isEditingTranscript ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleCopyTranscript}
+                        disabled={!finalTranscriptText}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-600/20 px-3 py-1.5 text-xs font-semibold text-emerald-400 transition-all hover:bg-emerald-600 hover:text-white disabled:opacity-40"
+                      >
+                        {copiedTranscript ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        <span>{copiedTranscript ? 'Copied Transcript!' : 'Copy Transcript'}</span>
+                      </button>
+
+                      {onReprocessJob && (
+                        <button
+                          type="button"
+                          onClick={handleReprocess}
+                          disabled={isReprocessing || !job.rawTranscript}
+                          className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-600/20 px-3 py-1.5 text-xs font-semibold text-indigo-300 transition-all hover:bg-indigo-600 hover:text-white disabled:opacity-40"
+                          title={
+                            job.rawTranscript
+                              ? 'Re-run AI editing and verification with the latest client prompt'
+                              : 'Raw transcript is required before re-running AI edit'
+                          }
+                        >
+                          {isReprocessing ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )}
+                          <span>{isReprocessing ? 'Re-running AI Edit...' : 'Re-run AI Edit'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={startManualEdit}
+                        className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-slate-700"
+                      >
+                        <Edit3 className="h-3.5 w-3.5 text-blue-400" />
+                        <span>Edit Manually</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingTranscript(false)}
+                        className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-400 hover:text-slate-200"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveEdit}
+                        disabled={isSavingEdit}
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{isSavingEdit ? 'Saving...' : 'Save Manual Edit'}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -786,7 +669,7 @@ export default function LeadDetailModal({
                         </strong>
                         , but in the call transcript the agent or prospect pitched/mentioned{' '}
                         <strong className="text-rose-300 underline">
-                          &ldquo;{job.verificationResult?.detectedLeadDetails?.detectedAssetTitle || 'a different asset (e.g. LMS / ATS)'}&rdquo;
+                          &ldquo;{job.verificationResult?.detectedLeadDetails?.detectedAssetTitle || 'a different asset'}&rdquo;
                         </strong>
                         .
                       </p>
@@ -807,7 +690,7 @@ export default function LeadDetailModal({
                   <div className="mt-1 truncate text-xs font-semibold text-slate-100" title={job.lead?.contactName}>
                     {job.lead?.contactName || 'N/A'}
                   </div>
-                  <div className="mt-1 text-[10px] text-emerald-400">
+                  <div className="mt-1 text-[10px] text-emerald-400 truncate">
                     {job.verificationResult?.detectedLeadDetails?.contactName
                       ? `Detected: ${job.verificationResult.detectedLeadDetails.contactName}`
                       : 'Verified in CRM'}
@@ -819,7 +702,7 @@ export default function LeadDetailModal({
                   <div className="mt-1 truncate text-xs font-semibold text-slate-100" title={job.lead?.companyName}>
                     {job.lead?.companyName || 'N/A'}
                   </div>
-                  <div className="mt-1 text-[10px] text-emerald-400">
+                  <div className="mt-1 text-[10px] text-emerald-400 truncate">
                     {job.verificationResult?.detectedLeadDetails?.companyName
                       ? `Detected: ${job.verificationResult.detectedLeadDetails.companyName}`
                       : 'Verified in CRM'}
@@ -831,7 +714,7 @@ export default function LeadDetailModal({
                   <div className="mt-1 truncate text-xs font-semibold text-slate-100" title={job.lead?.jobTitle || ''}>
                     {job.lead?.jobTitle || 'N/A'}
                   </div>
-                  <div className="mt-1 text-[10px] text-slate-400">
+                  <div className="mt-1 text-[10px] text-slate-400 truncate">
                     {job.verificationResult?.detectedLeadDetails?.jobTitle
                       ? `Detected: ${job.verificationResult.detectedLeadDetails.jobTitle}`
                       : 'Verified in CRM'}
@@ -843,19 +726,20 @@ export default function LeadDetailModal({
                   <div className="mt-1 truncate text-xs font-semibold text-slate-100" title={job.lead?.email || ''}>
                     {job.lead?.email || 'N/A'}
                   </div>
-                  <div className="mt-1 text-[10px] text-slate-400">
+                  <div className="mt-1 text-[10px] text-slate-400 truncate">
                     {job.verificationResult?.detectedLeadDetails?.email
                       ? `Detected: ${job.verificationResult.detectedLeadDetails.email}`
                       : 'Verified in CRM'}
                   </div>
                 </div>
 
-                {/* 5th Column: Campaign Asset Title */}
-                <div className={`rounded-xl border p-3 ${
-                  job.verificationResult?.hasAssetMismatch || job.verificationResult?.detectedLeadDetails?.assetStatus === 'MISMATCH'
-                    ? 'border-rose-500/50 bg-rose-950/30'
-                    : 'border-white/10 bg-[rgba(10,15,29,0.55)]'
-                }`}>
+                <div
+                  className={`rounded-xl border p-3 ${
+                    job.verificationResult?.hasAssetMismatch || job.verificationResult?.detectedLeadDetails?.assetStatus === 'MISMATCH'
+                      ? 'border-rose-500/50 bg-rose-950/30'
+                      : 'border-white/10 bg-[rgba(10,15,29,0.55)]'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold uppercase text-slate-400">Asset Title</span>
                     {job.verificationResult?.hasAssetMismatch && (
@@ -872,7 +756,10 @@ export default function LeadDetailModal({
                   </div>
                   <div className="mt-1 text-[10px]">
                     {job.verificationResult?.detectedLeadDetails?.assetStatus === 'MISMATCH' ? (
-                      <span className="font-bold text-rose-300 truncate block" title={job.verificationResult.detectedLeadDetails.detectedAssetTitle || ''}>
+                      <span
+                        className="font-bold text-rose-300 truncate block"
+                        title={job.verificationResult.detectedLeadDetails.detectedAssetTitle || ''}
+                      >
                         ⚠️ Pitched: {job.verificationResult.detectedLeadDetails.detectedAssetTitle || 'Different Asset'}
                       </span>
                     ) : job.verificationResult?.detectedLeadDetails?.assetStatus === 'MATCH' ? (
@@ -902,77 +789,101 @@ export default function LeadDetailModal({
                         <span className="text-rose-400 line-through">&ldquo;{corr.originalInTranscript}&rdquo;</span>
                         <span className="text-slate-400">➔</span>
                         <span className="font-semibold text-emerald-300">&ldquo;{corr.correctedTo}&rdquo;</span>
-                        {corr.explanation && (
-                          <span className="text-[11px] text-slate-400 italic">({corr.explanation})</span>
-                        )}
+                        {corr.explanation && <span className="text-[11px] text-slate-400 italic">({corr.explanation})</span>}
                       </div>
                     ))}
                   </div>
                 </div>
               )}
 
-              {/* Verified Transcript Body */}
-              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-5 font-sans text-xs leading-relaxed text-slate-200">
-                <div
-                  className="whitespace-pre-wrap leading-relaxed"
-                  dangerouslySetInnerHTML={{
-                    __html: highlightEntities(
-                      job.verifiedTranscript || job.editedTranscript || 'No verified transcript yet.',
-                      [
-                        job.lead?.contactName || '',
-                        job.lead?.companyName || '',
-                        job.lead?.email || '',
-                        job.lead?.jobTitle || '',
-                        job.campaign?.assetTitle || '',
-                      ],
-                      job.verificationResult?.hasAssetMismatch && job.verificationResult?.detectedLeadDetails?.detectedAssetTitle
-                        ? [job.verificationResult.detectedLeadDetails.detectedAssetTitle]
-                        : []
-                    ),
-                  }}
+              {/* Verified Transcript Body or Inline Manual Editor */}
+              {isEditingTranscript ? (
+                <textarea
+                  rows={14}
+                  value={editedText}
+                  onChange={(e) => setEditedText(e.target.value)}
+                  className="w-full p-4 bg-slate-950 border border-blue-500/40 rounded-xl text-xs text-slate-200 font-sans leading-relaxed focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
-              </div>
+              ) : (
+                <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-5 font-sans text-xs leading-relaxed text-slate-200">
+                  <div
+                    className="whitespace-pre-wrap leading-relaxed"
+                    dangerouslySetInnerHTML={{
+                      __html: highlightEntities(
+                        finalTranscriptText || 'No verified transcript yet.',
+                        [
+                          job.lead?.contactName || '',
+                          job.lead?.companyName || '',
+                          job.lead?.email || '',
+                          job.lead?.jobTitle || '',
+                          job.campaign?.assetTitle || '',
+                        ],
+                        job.verificationResult?.hasAssetMismatch && job.verificationResult?.detectedLeadDetails?.detectedAssetTitle
+                          ? [job.verificationResult.detectedLeadDetails.detectedAssetTitle]
+                          : []
+                      ),
+                    }}
+                  />
+                </div>
+              )}
             </div>
           )}
 
           {/* TAB 2: AI-EDITED TRANSCRIPT */}
           {activeTab === 'edited' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Cleaned & Formatted Transcript (Gemini AI)
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                      Cleaned & Formatted Transcript (Gemini AI)
+                    </h3>
+                    <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-mono font-bold text-indigo-300">
+                      Prompt: {job.promptVersionUsed || 'Standard v1'}
+                    </span>
+                    {manuallyEdited && (
+                      <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                        Manually Edited
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Prompt Version Tag: <code className="text-blue-400 font-mono">{job.promptVersionUsed || 'Standard v1'}</code>
+                    Saving a manual edit automatically syncs both the AI-Edited and Verified transcripts.
                   </p>
                 </div>
 
                 {!isEditingTranscript ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
+                      type="button"
                       onClick={handleCopyTranscript}
-                      disabled={!job.editedTranscript}
+                      disabled={!finalTranscriptText}
                       className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-emerald-500/30 transition-all cursor-pointer disabled:opacity-40"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>{copiedTranscript ? 'Copied Transcript!' : 'Copy Edited Transcript'}</span>
+                      {copiedTranscript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedTranscript ? 'Copied Transcript!' : 'Copy Transcript'}</span>
                     </button>
 
-                    <button
-                      onClick={handleCopyFeedback}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-400 hover:text-white border border-indigo-500/30 transition-all cursor-pointer"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>{copiedFeedback ? 'Copied Feedback!' : 'Copy Agent Feedback'}</span>
-                    </button>
+                    {onReprocessJob && (
+                      <button
+                        type="button"
+                        onClick={handleReprocess}
+                        disabled={isReprocessing || !job.rawTranscript}
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 transition-all cursor-pointer disabled:opacity-40"
+                      >
+                        {isReprocessing ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isReprocessing ? 'Re-running AI Edit...' : 'Re-run AI Edit'}</span>
+                      </button>
+                    )}
 
                     <button
-                      onClick={() => {
-                        setEditedText(job.editedTranscript || '');
-                        setIsEditingTranscript(true);
-                      }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
+                      type="button"
+                      onClick={startManualEdit}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
                     >
                       <Edit3 className="w-3.5 h-3.5 text-blue-400" />
                       <span>Edit Manually</span>
@@ -981,15 +892,17 @@ export default function LeadDetailModal({
                 ) : (
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => setIsEditingTranscript(false)}
                       className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-400 hover:text-slate-200"
                     >
                       Cancel
                     </button>
                     <button
+                      type="button"
                       onClick={handleSaveEdit}
                       disabled={isSavingEdit}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow"
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow cursor-pointer disabled:opacity-50"
                     >
                       <Save className="w-3.5 h-3.5" />
                       <span>{isSavingEdit ? 'Saving...' : 'Save Manual Edit'}</span>
@@ -1003,7 +916,7 @@ export default function LeadDetailModal({
                   rows={14}
                   value={editedText}
                   onChange={(e) => setEditedText(e.target.value)}
-                  className="w-full p-4 bg-slate-950 border border-blue-500/40 rounded-xl text-xs text-slate-200 font-mono leading-relaxed focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  className="w-full p-4 bg-slate-950 border border-blue-500/40 rounded-xl text-xs text-slate-200 font-sans leading-relaxed focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
               ) : (
                 <div className="p-5 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-200 leading-relaxed font-sans whitespace-pre-wrap">
@@ -1013,12 +926,12 @@ export default function LeadDetailModal({
             </div>
           )}
 
-          {/* TAB 3: RAW SPEAKER-LABELED STT */}
+          {/* TAB 3: RAW TRANSCRIPT */}
           {activeTab === 'raw' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Google Speech-to-Text Diarization & Word Offsets
+                  Raw Speech-to-Text Transcript & Diarization
                 </h3>
                 <span className="text-xs text-slate-500 font-mono">
                   Confidence: {((job.rawTranscript?.confidence || 0.95) * 100).toFixed(1)}% | Duration:{' '}
@@ -1027,52 +940,60 @@ export default function LeadDetailModal({
               </div>
 
               <div className="space-y-3">
-                {job.rawTranscript?.utterances?.map((utt, idx) => (
-                  <div
-                    key={idx}
-                    className={`p-3.5 rounded-xl border ${
-                      utt.speakerTag === 1
-                        ? 'bg-blue-950/20 border-blue-900/30 text-blue-100'
-                        : 'bg-indigo-950/20 border-indigo-900/30 text-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1.5">
-                      <span className="text-xs font-bold text-blue-400">{utt.speakerName}</span>
-                      <span className="text-[10px] font-mono text-slate-500">
-                        {utt.startTime} - {utt.endTime}
-                      </span>
+                {job.rawTranscript?.utterances?.length ? (
+                  job.rawTranscript.utterances.map((utt, idx) => (
+                    <div
+                      key={idx}
+                      className={`p-3.5 rounded-xl border ${
+                        utt.speakerTag === 1
+                          ? 'bg-blue-950/20 border-blue-900/30 text-blue-100'
+                          : 'bg-indigo-950/20 border-indigo-900/30 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xs font-bold text-blue-400">{utt.speakerName}</span>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          {utt.startTime} - {utt.endTime}
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed">{utt.transcript}</p>
                     </div>
-                    <p className="text-xs leading-relaxed">{utt.transcript}</p>
+                  ))
+                ) : job.rawTranscript?.fullText ? (
+                  <div className="p-5 bg-slate-950/80 border border-slate-800 rounded-xl text-xs text-slate-200 leading-relaxed font-sans whitespace-pre-wrap">
+                    {job.rawTranscript.fullText}
                   </div>
-                )) || (
+                ) : (
                   <div className="p-5 text-xs text-slate-500 text-center">No raw transcript available.</div>
                 )}
               </div>
             </div>
           )}
 
-          {/* TAB 4: AUDIT TRAIL */}
+          {/* TAB 4: AUDIT LOG */}
           {activeTab === 'audit' && (
             <div className="space-y-4">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                Processing Lifecycle & Manual Override Audit Log
+                Processing Lifecycle & Manual Edit Audit Log
               </h3>
               <div className="relative border-l-2 border-slate-800 ml-3 space-y-6 py-2">
                 {(job.auditLogs || []).length === 0 ? (
                   <div className="pl-6 text-xs text-slate-500">No audit logs recorded.</div>
                 ) : (
-                  [...(job.auditLogs || [])].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()).map((log) => (
-                  <div key={log.id} className="relative pl-6">
-                    <div className="absolute -left-[9px] top-1 w-4 h-4 rounded-full bg-slate-800 border-2 border-blue-500" />
-                    <div className="flex items-center gap-3">
-                      <span className="text-xs font-bold text-slate-200">{log.action.replaceAll('_', ' ')}</span>
-                      <span className="text-[10px] font-mono text-slate-500">
-                        {new Date(log.timestamp).toLocaleString()}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-400 mt-1">{log.details}</p>
-                  </div>
-                  ))
+                  [...(job.auditLogs || [])]
+                    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+                    .map((log) => (
+                      <div key={log.id} className="relative pl-6">
+                        <div className="absolute -left-[9px] top-1 w-4 h-4 rounded-full bg-slate-800 border-2 border-blue-500" />
+                        <div className="flex items-center gap-3">
+                          <span className="text-xs font-bold text-slate-200">{log.action.replaceAll('_', ' ')}</span>
+                          <span className="text-[10px] font-mono text-slate-500">
+                            {new Date(log.timestamp).toLocaleString()}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-1">{log.details}</p>
+                      </div>
+                    ))
                 )}
               </div>
             </div>

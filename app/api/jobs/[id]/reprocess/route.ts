@@ -2,12 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { dbStore } from '../../../../../lib/db/store';
 import { geminiService } from '../../../../../lib/ai/geminiService';
 import { transcriptVerifier } from '../../../../../lib/ai/transcriptVerifier';
-import { qaEngine } from '../../../../../lib/qa/qaEngine';
+import { pushQaResultToCrm } from '../../../../../lib/crm/crmWriteback';
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
-    const job = dbStore.getJobById(id);
+    const job = await dbStore.ensureJobLoaded(id);
 
     if (!job) {
       return NextResponse.json({ success: false, error: `Job not found: ${id}` }, { status: 404 });
@@ -57,7 +57,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         job.editedTranscript
       );
       job.verifiedTranscript = verified.verifiedTranscript;
-      job.verificationResult = verified.result;
+      job.verificationResult = {
+        ...verified.result,
+        manuallyEdited: false,
+      };
 
       if (verified.result.hasAssetMismatch) {
         dbStore.addAuditLog(
@@ -67,21 +70,6 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         );
       }
 
-      job.status = 'QA_EVALUATING';
-      dbStore.saveJob(job);
-
-      const qaResult = await qaEngine.evaluateLead(
-        client,
-        campaign,
-        lead,
-        job.rawTranscript,
-        job.verifiedTranscript || edited.editedTranscript
-      );
-
-      job.qaResultJson = qaResult;
-      job.qaStatus = qaResult.qualificationStatus;
-      job.promptTokens = (job.promptTokens || 0) + Number(qaResult.metadata?.promptTokens || 0);
-      job.completionTokens = (job.completionTokens || 0) + Number(qaResult.metadata?.completionTokens || 0);
       job.status = 'COMPLETED';
       job.stepError = undefined;
     } catch (err: any) {
@@ -99,10 +87,14 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       'JOB_REPROCESSED',
       `Manual reprocessing completed with latest client prompt (Version ${client.promptVersion || 1}).`
     );
+    await pushQaResultToCrm(job, lead);
+
+    const refreshedJob = dbStore.getJobById(job.id) || job;
+    const auditLogs = dbStore.getAuditLogs(job.id);
 
     return NextResponse.json({
       success: true,
-      job,
+      job: { ...refreshedJob, auditLogs },
       message: `Lead ${job.leadRef} reprocessed successfully with latest prompt version!`,
     });
   } catch (err: any) {

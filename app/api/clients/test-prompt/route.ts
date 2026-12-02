@@ -1,12 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { dbStore } from '../../../../lib/db/store';
 import { geminiService } from '../../../../lib/ai/geminiService';
-import { PromptBuilder } from '../../../../lib/ai/promptBuilder';
+import { transcriptVerifier } from '../../../../lib/ai/transcriptVerifier';
+import {
+  PromptBuilder,
+  DEFAULT_SAMPLE_RAW_TRANSCRIPT,
+  DEFAULT_PREVIEW_LEAD,
+} from '../../../../lib/ai/promptBuilder';
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { clientCode, campaignCode, promptText, sampleTranscript } = body;
+    const {
+      clientCode,
+      campaignCode,
+      promptText,
+      sampleTranscript,
+      lead,
+      includeVerification = true,
+    } = body;
 
     if (!clientCode) {
       return NextResponse.json({ success: false, error: 'clientCode is required' }, { status: 400 });
@@ -17,20 +29,34 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: `Client not found for code ${clientCode}` }, { status: 404 });
     }
 
+    const effectiveClientPrompt = (promptText ?? client.globalPrompt ?? '').trim();
+    if (!effectiveClientPrompt) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Client ${client.code} has no Transcript Editing AI Prompt configured. Enter a prompt before testing.`,
+        },
+        { status: 400 }
+      );
+    }
+
     const campaign = campaignCode ? dbStore.getCampaignByCode(campaignCode) : undefined;
+    const previewLead = lead || {
+      ...DEFAULT_PREVIEW_LEAD,
+      clientCode: client.code,
+      campaignCode: campaign?.code || DEFAULT_PREVIEW_LEAD.campaignCode,
+    };
 
     const sampleText =
       sampleTranscript && sampleTranscript.trim().length > 0
         ? sampleTranscript
-        : `[Prospect]: Hi, this is Sarah from Austin Neurosurgical Institute. We are evaluating new medical billing and scheduling software for our 15 user seats.
-[Sales Agent]: Great to speak with you Sarah! What is your implementation timeframe for a new system?
-[Prospect]: We need to go live within 3 to 6 months. Budget is approved around $45k annually, but integration with Epic EHR is mandatory.
-[Sales Agent]: Understood. Let's schedule a technical demo for next Tuesday at 2 PM.`;
+        : DEFAULT_SAMPLE_RAW_TRANSCRIPT;
 
     const promptResult = PromptBuilder.buildPrompt({
       client,
       campaign,
-      customClientPrompt: promptText || client.globalPrompt,
+      lead: previewLead,
+      customClientPrompt: effectiveClientPrompt,
       rawTranscript: {
         fullText: sampleText,
         utterances: [],
@@ -40,17 +66,34 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    const previewOutput = await geminiService.testPromptPreview(
-      promptText || client.globalPrompt,
+    const editedOutput = await geminiService.testPromptPreview(
+      effectiveClientPrompt,
       sampleText,
       client,
-      campaign
+      campaign,
+      previewLead
     );
+
+    let previewOutput = editedOutput;
+    let verificationResult = null;
+
+    if (includeVerification) {
+      const verified = await transcriptVerifier.verifyAndCorrectTranscript(
+        client,
+        campaign,
+        previewLead,
+        editedOutput
+      );
+      previewOutput = verified.verifiedTranscript;
+      verificationResult = verified.result;
+    }
 
     return NextResponse.json({
       success: true,
       effectivePrompt: promptResult.finalPrompt,
+      editedOutput,
       previewOutput,
+      verificationResult,
       versionTag: promptResult.versionTag,
     });
   } catch (err: any) {

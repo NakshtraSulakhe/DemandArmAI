@@ -5,6 +5,8 @@ import { SystemSettingsConfig, ProviderMetadata } from '../types';
 export interface GeminiCredentials {
   apiKey: string;
   model: string;
+  temperature?: number;
+  maxTokens?: number;
 }
 
 export interface GoogleSttCredentials {
@@ -50,6 +52,8 @@ export class CredentialService {
     return {
       apiKey: apiKey.trim(),
       model: model.replace(/-(high|low|medium)$/i, '').trim(),
+      temperature: settings.geminiTemperature ?? 0.2,
+      maxTokens: settings.geminiMaxTokens || 4096,
     };
   }
 
@@ -159,7 +163,7 @@ export class CredentialService {
       maxConcurrency: settings.maxConcurrency || 3,
       autoSyncInterval: settings.autoSyncInterval || 15,
       autoGenerateTranscripts: settings.autoGenerateTranscripts ?? true,
-      autoQaEvaluation: settings.autoQaEvaluation ?? true,
+      autoQaEvaluation: settings.autoQaEvaluation ?? false,
       audioRetentionDays: settings.audioRetentionDays || 90,
       updatedAt: settings.updatedAt,
     };

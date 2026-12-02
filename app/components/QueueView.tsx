@@ -19,12 +19,21 @@ import {
   ShieldCheck,
   Shield,
   Zap,
+  Download,
+  RefreshCw,
 } from 'lucide-react';
 import { ClientConfig, CampaignConfig, ProcessingJobItem, UserRole } from '../../lib/types';
+import {
+  downloadTranscriptCsv,
+  formatCompactPromptVersion,
+  getClientCurrentPromptVersion,
+  isPromptVersionOutdated,
+} from '../../lib/utils/transcriptHelpers';
 import StatusBadge from './ui/StatusBadge';
 import { usePopup } from './ui/Popup';
 import EmptyState from './ui/EmptyState';
 import RowActions from './ui/RowActions';
+import type { ToastItem } from './ui/Toast';
 
 export type QueueTab = 'active' | 'failed' | 'completed' | 'skipped';
 
@@ -42,7 +51,6 @@ const PROCESS_STEPS = [
   { key: 'transcript', label: '2', name: 'Transcript', short: 'Text' },
   { key: 'edit', label: '3', name: 'Edit', short: 'Edit' },
   { key: 'verify', label: '4', name: 'Verify', short: 'Verify' },
-  { key: 'score', label: '5', name: 'Score', short: 'Score' },
 ] as const;
 
 function ProcessSequence({ job }: { job: ProcessingJobItem }) {
@@ -51,7 +59,6 @@ function ProcessSequence({ job }: { job: ProcessingJobItem }) {
     transcript: !!job.rawTranscript,
     edit: !!job.editedTranscript,
     verify: !!job.verifiedTranscript,
-    score: !!(job.qaResultJson || job.qaStatus),
   };
 
   return (
@@ -125,8 +132,10 @@ interface QueueViewProps {
   onRetryJob: (jobId: string) => void;
   onJobFinished: (job: ProcessingJobItem) => void;
   onActionError: (message: string) => void;
+  onNotify?: (tone: ToastItem['tone'], message: string) => void;
   onMoved: (job: ProcessingJobItem) => void;
   onDeleted?: () => void;
+  onBulkReprocessed?: () => void;
   onProcessQueue: () => void;
   isProcessing: boolean;
   isProcessingPaused?: boolean;
@@ -171,8 +180,10 @@ export default function QueueView({
   onRetryJob,
   onJobFinished,
   onActionError,
+  onNotify,
   onMoved,
   onDeleted,
+  onBulkReprocessed,
   onProcessQueue,
   isProcessing,
   isProcessingPaused = false,
@@ -181,9 +192,11 @@ export default function QueueView({
 }: QueueViewProps) {
   const popup = usePopup();
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkReprocessing, setBulkReprocessing] = useState<{ done: number; total: number } | null>(null);
   const pageIds = jobs.map((job) => job.id);
   const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.includes(id));
   const somePageSelected = pageIds.some((id) => selectedIds.includes(id));
+  const selectedReprocessableJobs = jobs.filter((job) => selectedIds.includes(job.id) && !!job.rawTranscript);
 
   useEffect(() => {
     const visible = new Set(pageIds);
@@ -197,6 +210,41 @@ export default function QueueView({
     setSelectedIds((current) =>
       allPageSelected ? current.filter((id) => !pageIds.includes(id)) : Array.from(new Set([...current, ...pageIds]))
     );
+  };
+
+  const handleBulkReprocess = async () => {
+    const eligible = selectedReprocessableJobs;
+    if (eligible.length === 0) {
+      onNotify?.('warning', 'None of the selected leads have a raw transcript ready for AI re-editing.');
+      return;
+    }
+    setBulkReprocessing({ done: 0, total: eligible.length });
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      for (const job of eligible) {
+        try {
+          const res = await fetch(`/api/jobs/${job.id}/reprocess`, { method: 'POST' });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            succeeded += 1;
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+        setBulkReprocessing((prev) => (prev ? { ...prev, done: prev.done + 1 } : null));
+      }
+      setSelectedIds([]);
+      onBulkReprocessed?.();
+      onNotify?.(
+        failed > 0 && succeeded === 0 ? 'warning' : 'success',
+        `Bulk AI re-edit finished: ${succeeded} succeeded${failed > 0 ? `, ${failed} failed` : ''}.`
+      );
+    } finally {
+      setBulkReprocessing(null);
+    }
   };
   const availableCampaigns =
     selectedClientCode !== 'ALL'
@@ -387,10 +435,15 @@ export default function QueueView({
 
             <select value={qaFilter} onChange={(e) => setQaFilter(e.target.value)} className={filterClass} aria-label="Quality">
               <option value="ALL">All QA statuses</option>
-              <option value="QUALIFIED">Qualified</option>
-              <option value="NEEDS_REVIEW">Needs Review</option>
               <option value="Pending QA">Pending QA</option>
-              <option value="REJECTED">Rejected</option>
+              <option value="TBD">TBD</option>
+              <option value="In Progress">In Progress</option>
+              <option value="Qualified">Qualified</option>
+              <option value="Disqualified">Disqualified</option>
+              <option value="Rework Needed">Rework Needed</option>
+              <option value="Reopened">Reopened</option>
+              <option value="Rectified">Rectified</option>
+              <option value="Duplicate/Supp">Duplicate/Supp</option>
             </select>
 
             <select value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} className={filterClass} aria-label="Agent">
@@ -465,9 +518,6 @@ export default function QueueView({
           {dateFilter === 'today'
             ? `Current UTC day ${qualitySummary.utcDay || ''}. This list and the lead counts use UTC, so the US workday stays on one date from India.`
             : 'Date filter is using UTC. Choose Today (UTC) to see the current US workday.'}
-          {qualitySummary.scoredCount > 0 && qualitySummary.averageQuality !== null
-            ? ` Average call quality in this view: ${qualitySummary.averageQuality}%.`
-            : ' No scored call in this view yet.'}
           {selectedTab === 'completed' ? ' Finished leads stay in completion order.' : ''}
         </p>
 
@@ -507,6 +557,28 @@ export default function QueueView({
                       Skip selected
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn-secondary inline-flex items-center gap-1.5"
+                    disabled={!!bulkReprocessing || selectedReprocessableJobs.length === 0}
+                    onClick={() => void handleBulkReprocess()}
+                    title={
+                      selectedReprocessableJobs.length === 0
+                        ? 'Select leads with a raw transcript to re-run AI edit'
+                        : `Re-run AI edit on ${selectedReprocessableJobs.length} selected lead(s) with raw transcripts`
+                    }
+                  >
+                    {bulkReprocessing ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                    )}
+                    <span>
+                      {bulkReprocessing
+                        ? `Re-running AI Edit (${bulkReprocessing.done}/${bulkReprocessing.total})...`
+                        : `Re-run AI Edit (${selectedReprocessableJobs.length})`}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     className="btn-secondary"
@@ -567,17 +639,13 @@ export default function QueueView({
                   </button>
                   <button
                     type="button"
-                    className="btn-secondary"
+                    className="btn-secondary inline-flex items-center gap-1.5"
                     onClick={() => {
                       const chosen = jobs.filter((job) => selectedIds.includes(job.id));
-                      const lines = ['lead,company,status', ...chosen.map((job) => `"${job.lead?.contactName || ''}","${job.lead?.companyName || ''}","${job.qaStatus || job.status}"`)];
-                      const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
-                      const link = document.createElement('a');
-                      link.href = URL.createObjectURL(blob);
-                      link.download = 'queue-export.csv';
-                      link.click();
+                      downloadTranscriptCsv(chosen, `queue-transcripts-${selectedTab}.csv`);
                     }}
                   >
+                    <Download className="w-3.5 h-3.5" />
                     Export CSV
                   </button>
                 </div>
@@ -632,7 +700,6 @@ export default function QueueView({
                   const lead = job.lead;
                   const crmQa = (lead?.qaStatusCrm || 'Pending QA').toString().trim();
                   const aiQa = (job.manualOverrideStatus || job.qaStatus || 'Not scored').toString().trim();
-                  const qualityScore = typeof job.qaResultJson?.overallScore === 'number' ? job.qaResultJson.overallScore : null;
 
                   const rawLeadDate = (lead as any)?.rawLeadData?.created_at_utc || (lead as any)?.rawLeadData?.created_at || (lead as any)?.rawLeadData?.lead_date || lead?.createdAt || lead?.syncedAt || job.createdAt;
                   const createdDateObj = crmCreatedDate(rawLeadDate);
@@ -714,12 +781,30 @@ export default function QueueView({
                             <StatusBadge status={crmQa} size="sm" />
                           </div>
                           <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="w-7 shrink-0 text-[10px] font-bold uppercase text-slate-500">AI</span>
-                            <StatusBadge status={aiQa} customLabel={aiQa === 'Not scored' ? 'Not scored' : undefined} size="sm" />
+                            <span className="w-7 shrink-0 text-[10px] font-bold uppercase text-slate-500">QA</span>
+                            <StatusBadge status={aiQa} customLabel={aiQa === 'Not scored' ? 'Pending Review' : undefined} size="sm" />
                           </div>
-                          <div className="font-mono text-[11px] font-bold text-slate-200">
-                            {qualityScore === null ? 'Quality —' : `Quality ${qualityScore}%`}
-                          </div>
+                          {job.promptVersionUsed && (() => {
+                            const currentClientVersion = getClientCurrentPromptVersion(job, clients);
+                            const outdated = isPromptVersionOutdated(job.promptVersionUsed, currentClientVersion);
+                            const shortVer = formatCompactPromptVersion(job.promptVersionUsed);
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border w-fit ${
+                                  outdated
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                    : 'bg-slate-800/90 text-slate-300 border-slate-700'
+                                }`}
+                                title={
+                                  outdated
+                                    ? `${job.promptVersionUsed} (Outdated — client is now on v${currentClientVersion})`
+                                    : `Prompt version: ${job.promptVersionUsed}`
+                                }
+                              >
+                                {shortVer}{outdated ? ' • Outdated' : ''}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </td>
 

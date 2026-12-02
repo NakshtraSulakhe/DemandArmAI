@@ -102,7 +102,7 @@ export default function RowActions({
   const regenerate = async () => {
     const accepted = await popup.confirm({
       title: 'Regenerate this lead',
-      message: 'Regenerate the cleaned transcript and QA score for this lead? The recording is not transcribed again.',
+      message: 'Regenerate the edited and verified transcript for this lead using the latest prompt? The recording is not transcribed again.',
       confirmLabel: 'Regenerate',
     });
     if (!accepted) return;
@@ -192,7 +192,7 @@ export default function RowActions({
   const canRestore = allowRestore && !showProgress && job.status === 'SKIPPED';
 
   const primary = canProcess
-    ? { label: 'Process', title: 'Transcribe, clean, and score this call', className: 'action-process', icon: <Play className="h-3 w-3 fill-current" />, onClick: startProcess }
+    ? { label: 'Process', title: 'Transcribe, edit, and verify this call', className: 'action-process', icon: <Play className="h-3 w-3 fill-current" />, onClick: startProcess }
     : canRetry
       ? { label: 'Retry', title: 'Retry this lead', className: 'action-retry', icon: <RotateCw className="h-3 w-3" />, onClick: () => onRetry(job.id) }
       : canRestore
@@ -223,7 +223,7 @@ export default function RowActions({
           </button>
         )}
         {canSkip && iconButton('Skip this lead. It moves to the Skipped tab and is not processed.', 'action-skip', <SkipForward className="h-3.5 w-3.5" />, () => moveLead(false))}
-        {canRegenerate && iconButton('Regenerate the cleaned transcript and QA score', 'action-regenerate', <Sparkles className="h-3.5 w-3.5" />, () => void regenerate())}
+        {canRegenerate && iconButton('Regenerate the edited and verified transcript', 'action-regenerate', <Sparkles className="h-3.5 w-3.5" />, () => void regenerate())}
         {canProcessAgain && iconButton('Restart from the recording', 'action-retry', <RotateCw className="h-3.5 w-3.5" />, () => void processAgain())}
         {iconButton('Delete this lead', 'action-delete', <Trash2 className="h-3.5 w-3.5" />, () => void deleteLead())}
       </div>

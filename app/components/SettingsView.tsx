@@ -65,7 +65,7 @@ interface SettingsData {
   maxConcurrency: number;
   autoSyncInterval: number;
   autoGenerateTranscripts: boolean;
-  autoQaEvaluation: boolean;
+  autoQaEvaluation?: boolean;
   audioRetentionDays: number;
   updatedAt?: string;
 }
@@ -81,6 +81,7 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
   const [settingsData, setSettingsData] = useState<SettingsData | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -116,7 +117,6 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
   const [maxConcurrency, setMaxConcurrency] = useState(3);
   const [autoSyncInterval, setAutoSyncInterval] = useState(15);
   const [autoGenerateTranscripts, setAutoGenerateTranscripts] = useState(true);
-  const [autoQaEvaluation, setAutoQaEvaluation] = useState(true);
   const [audioRetentionDays, setAudioRetentionDays] = useState(90);
 
   // Test Connection status states
@@ -125,11 +125,15 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
 
   const fetchSettings = async () => {
     setIsLoading(true);
+    setLoadError('');
     try {
-      const settingsRes = await fetch('/api/settings');
-      const data = await settingsRes.json();
-      if (data.success && data.settings) {
-        const s: SettingsData = data.settings;
+      const [settingsOutcome, logsOutcome] = await Promise.allSettled([
+        fetch('/api/settings').then((res) => res.json()),
+        fetch('/api/audit-logs?limit=50').then((res) => res.json()),
+      ]);
+
+      if (settingsOutcome.status === 'fulfilled' && settingsOutcome.value?.success && settingsOutcome.value?.settings) {
+        const s: SettingsData = settingsOutcome.value.settings;
         setSettingsData(s);
         setGeminiModel(s.gemini?.model || 'gemini-3.8-flash');
         setGeminiTemp(s.gemini?.temperature ?? 0.2);
@@ -146,21 +150,21 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
         setMaxConcurrency(s.maxConcurrency || 3);
         setAutoSyncInterval(s.autoSyncInterval || 15);
         setAutoGenerateTranscripts(s.autoGenerateTranscripts ?? true);
-        setAutoQaEvaluation(s.autoQaEvaluation ?? true);
         setAudioRetentionDays(s.audioRetentionDays || 90);
+      } else {
+        const errMsg =
+          settingsOutcome.status === 'rejected'
+            ? settingsOutcome.reason?.message || 'Failed to load settings.'
+            : settingsOutcome.value?.error || 'Could not load system settings from the server.';
+        setLoadError(errMsg);
       }
-    } catch (err) {
-      console.error('Error fetching settings:', err);
-    }
 
-    try {
-      const logsRes = await fetch('/api/audit-logs?limit=50');
-      const logsData = await logsRes.json();
-      if (logsData.success && Array.isArray(logsData.logs)) {
-        setAuditLogs(logsData.logs);
+      if (logsOutcome.status === 'fulfilled' && logsOutcome.value?.success && Array.isArray(logsOutcome.value?.logs)) {
+        setAuditLogs(logsOutcome.value.logs);
       }
-    } catch (logErr) {
-      console.warn('Error fetching audit logs:', logErr);
+    } catch (err: any) {
+      console.error('Error fetching settings:', err);
+      setLoadError(err?.message || 'Failed to load settings.');
     } finally {
       setIsLoading(false);
     }
@@ -189,7 +193,6 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
         maxConcurrency,
         autoSyncInterval,
         autoGenerateTranscripts,
-        autoQaEvaluation,
         audioRetentionDays,
         crmWritebackUrl,
       };
@@ -276,8 +279,26 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
     }
   };
 
-  if (isLoading || !settingsData) {
+  if (isLoading) {
     return <div className="p-8 text-center text-xs text-slate-400">Loading API Credentials & Configuration...</div>;
+  }
+
+  if (!settingsData) {
+    return (
+      <div className="p-8 text-center space-y-3">
+        <div className="text-xs text-rose-300 font-semibold">
+          {loadError || 'Unable to load API Credentials & Configuration.'}
+        </div>
+        <button
+          type="button"
+          onClick={() => void fetchSettings()}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          Retry Loading Settings
+        </button>
+      </div>
+    );
   }
 
   const gemini = settingsData.gemini;
@@ -533,11 +554,12 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-slate-200 focus:outline-none focus:border-purple-500 font-mono text-[11px]"
                   >
                     <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended)</option>
-                    <option value="gemini-3.5-transcribe">gemini-3.5-transcribe (STT Dedicated)</option>
+                    <option value="gemini-3.7-flash">gemini-3.7-flash</option>
                     <option value="gemini-3.6-flash">gemini-3.6-flash</option>
                     <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
                     <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-                    <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+                    <option value="gemini-3.5-transcribe">gemini-3.5-transcribe (STT Dedicated)</option>
                   </select>
                 </div>
 
@@ -849,19 +871,6 @@ export default function SettingsView({ onSettingsUpdated, onSyncCrm, currentUser
                   type="checkbox"
                   checked={autoGenerateTranscripts}
                   onChange={(e) => setAutoGenerateTranscripts(e.target.checked)}
-                  className="rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-0"
-                />
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <label className="text-slate-300 font-medium">Automatic QA</label>
-                  <p className="text-[11px] text-slate-500">Off keeps the edited transcript and waits for you to retry scoring.</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={autoQaEvaluation}
-                  onChange={(e) => setAutoQaEvaluation(e.target.checked)}
                   className="rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-0"
                 />
               </div>

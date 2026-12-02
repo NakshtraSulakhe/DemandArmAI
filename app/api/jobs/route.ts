@@ -63,7 +63,7 @@ export async function GET(req: Request) {
       totalLeads: dbStore.getLeads().length,
       totalJobs: allJobs.length,
       completedJobs: allJobs.filter((j) => j.status === 'COMPLETED').length,
-      pendingJobs: allJobs.filter((j) => j.status === 'PENDING' || j.status === 'AUDIO_RETRIEVED' || j.status === 'TRANSCRIBING' || j.status === 'AI_EDITING' || j.status === 'QA_EVALUATING').length,
+      pendingJobs: allJobs.filter((j) => ['PENDING', 'AUDIO_RETRIEVED', 'TRANSCRIBING', 'AI_EDITING', 'AI_VERIFYING', 'QA_EVALUATING'].includes(j.status)).length,
       failedJobs: allJobs.filter((j) => j.status === 'FAILED').length,
       qualifiedLeads: allJobs.filter((j) => qaCategory(j.manualOverrideStatus || j.qaStatus || j.lead?.qaStatusCrm) === 'QUALIFIED').length,
       needsReviewLeads: allJobs.filter((j) => qaCategory(j.manualOverrideStatus || j.qaStatus || j.lead?.qaStatusCrm) === 'NEEDS_REVIEW').length,

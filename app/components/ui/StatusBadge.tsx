@@ -12,7 +12,13 @@ export type StatusVariant =
   | 'active'
   | 'stopped'
   | 'configured'
-  | 'processing';
+  | 'processing'
+  | 'tbd'
+  | 'in-progress'
+  | 'rework'
+  | 'reopened'
+  | 'rectified'
+  | 'duplicate';
 
 interface StatusBadgeProps {
   status: string | StatusVariant;
@@ -29,24 +35,43 @@ export default function StatusBadge({
   showDot = true,
   className = '',
 }: StatusBadgeProps) {
-  const norm = (status || '').toString().trim().toLowerCase();
+  const rawTrimmed = (status || '').toString().trim();
+  const norm = rawTrimmed.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
 
   let variant: StatusVariant = 'pending';
-  let label = customLabel || status;
+  let label = customLabel || rawTrimmed;
 
-  if (norm.includes('qualified') && !norm.includes('unqualified') && !norm.includes('disqualified')) {
+  if (norm === 'tbd' || norm === 'to be decided' || norm === 'to be determined') {
+    variant = 'tbd';
+    if (!customLabel) label = 'TBD';
+  } else if (norm === 'in progress' || norm === 'inprogress' || norm.includes('in progress')) {
+    variant = 'in-progress';
+    if (!customLabel) label = 'In Progress';
+  } else if (norm.includes('rework')) {
+    variant = 'rework';
+    if (!customLabel) label = 'Rework Needed';
+  } else if (norm.includes('reopen')) {
+    variant = 'reopened';
+    if (!customLabel) label = 'Reopened';
+  } else if (norm.includes('rectif')) {
+    variant = 'rectified';
+    if (!customLabel) label = 'Rectified';
+  } else if (norm.includes('duplicate') || norm.includes('supp')) {
+    variant = 'duplicate';
+    if (!customLabel) label = 'Duplicate/Supp';
+  } else if (norm.includes('disqualified') || norm.includes('unqualified') || norm.includes('rejected')) {
+    variant = 'disqualified';
+    if (!customLabel) label = 'Disqualified';
+  } else if (norm.includes('qualified')) {
     variant = 'qualified';
     if (!customLabel) label = 'Qualified';
   } else if (norm.includes('review')) {
     variant = 'needs-review';
     if (!customLabel) label = 'Needs Review';
-  } else if (norm.includes('disqualified') || norm.includes('unqualified') || norm.includes('rejected')) {
-    variant = 'disqualified';
-    if (!customLabel) label = 'Disqualified';
   } else if (norm.includes('failed') || norm.includes('error')) {
     variant = 'failed';
     if (!customLabel) label = 'Failed';
-  } else if (norm.includes('transcribing') || norm.includes('editing') || norm.includes('evaluating') || norm.includes('processing')) {
+  } else if (norm.includes('transcribing') || norm.includes('editing') || norm.includes('verifying') || norm.includes('evaluating') || norm.includes('processing')) {
     variant = 'processing';
     if (!customLabel) label = 'Processing';
   } else if (norm.includes('active') || norm.includes('live')) {
@@ -61,9 +86,12 @@ export default function StatusBadge({
   } else if (norm.includes('configured')) {
     variant = 'configured';
     if (!customLabel) label = 'Configured';
-  } else {
+  } else if (norm === 'pending' || norm === 'pending qa' || !norm || norm === 'not scored') {
     variant = 'pending';
     if (!customLabel) label = 'Pending QA';
+  } else {
+    variant = 'pending';
+    if (!customLabel) label = rawTrimmed;
   }
 
   const sizeClasses = {
@@ -91,6 +119,18 @@ export default function StatusBadge({
       'bg-amber-500/15 text-amber-400 border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-400 dark:border-amber-500/30 light-mode:bg-amber-50 light-mode:text-amber-700 light-mode:border-amber-200',
     configured:
       'bg-blue-500/15 text-blue-400 border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-400 dark:border-blue-500/30 light-mode:bg-blue-50 light-mode:text-blue-700 light-mode:border-blue-200',
+    tbd:
+      'bg-violet-500/15 text-violet-300 border-violet-500/30 light-mode:bg-violet-50 light-mode:text-violet-700 light-mode:border-violet-200',
+    'in-progress':
+      'bg-cyan-500/15 text-cyan-300 border-cyan-500/30 light-mode:bg-cyan-50 light-mode:text-cyan-700 light-mode:border-cyan-200',
+    rework:
+      'bg-amber-500/15 text-amber-300 border-amber-500/30 light-mode:bg-amber-50 light-mode:text-amber-700 light-mode:border-amber-200',
+    reopened:
+      'bg-orange-500/15 text-orange-300 border-orange-500/30 light-mode:bg-orange-50 light-mode:text-orange-700 light-mode:border-orange-200',
+    rectified:
+      'bg-teal-500/15 text-teal-300 border-teal-500/30 light-mode:bg-teal-50 light-mode:text-teal-700 light-mode:border-teal-200',
+    duplicate:
+      'bg-slate-500/20 text-slate-300 border-slate-500/35 light-mode:bg-slate-100 light-mode:text-slate-700 light-mode:border-slate-300',
   };
 
   const dotColors: Record<StatusVariant, string> = {
@@ -103,6 +143,12 @@ export default function StatusBadge({
     active: 'bg-emerald-400',
     stopped: 'bg-amber-400',
     configured: 'bg-blue-400',
+    tbd: 'bg-violet-400',
+    'in-progress': 'bg-cyan-400 animate-pulse',
+    rework: 'bg-amber-400',
+    reopened: 'bg-orange-400',
+    rectified: 'bg-teal-400',
+    duplicate: 'bg-slate-400',
   };
 
   return (

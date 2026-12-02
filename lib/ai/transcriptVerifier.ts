@@ -114,13 +114,15 @@ ${otherAssetsCatalog ? `- Other Known Assets in Client Catalog: ${otherAssetsCat
        - Add a correction/alert item with field: "assetTitle", originalInTranscript: "<what was spoken in transcript>", correctedTo: "MISMATCH ALERT (Pitched '<detected>' instead of expected '<expected>')", isMismatch: true.
      • NOT_MENTIONED: No specific whitepaper, asset, or guide title was named in the call.
 
-3. CONVERSATION PRESERVATION:
-   - DO NOT invent dialogue, remove conversational context, or alter speaker tags and timestamps. Only correct spelling and entity discrepancies.
+3. FORMAT & STYLE PRESERVATION (CRITICAL):
+   - DO NOT invent dialogue, remove conversational context, rewrite phrasing, or alter the transcript's formatting style.
+   - Preserve the EXACT line breaks, paragraph structure, speaker formatting (whether speaker-labeled or unlabeled), and wording style of the input EDITED TRANSCRIPT.
+   - ONLY apply minimal in-place spelling/entity corrections for the verified CRM lead details and Campaign Asset Title cross-check above.
 
 4. Return your response as STRICT JSON matching the following structure:
 
 {
-  "verifiedTranscript": "The full verbatim transcript with corrections applied",
+  "verifiedTranscript": "The full input transcript with ONLY minimal in-place CRM entity/spelling corrections applied, preserving exact line breaks, paragraph structure, speaker formatting, and wording style",
   "hasCorrections": boolean,
   "hasAssetMismatch": boolean,
   "corrections": [
@@ -152,7 +154,19 @@ ${trimmedTranscript}`;
 
     try {
       const { apiKey, model: configuredModel } = await credentialService.getGeminiCredentials();
-      const candidateModels = Array.from(new Set([configuredModel, 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash'].filter(Boolean)));
+      const candidateModels = Array.from(
+        new Set(
+          [
+            configuredModel,
+            'gemini-3.8-flash',
+            'gemini-3.7-flash',
+            'gemini-3.6-flash',
+            'gemini-3.5-flash',
+            'gemini-3.5-flash-lite',
+            'gemini-3.1-flash-lite',
+          ].filter(Boolean)
+        )
+      );
 
       let lastError = '';
       for (const modelName of candidateModels) {

@@ -495,7 +495,7 @@ export default function DashboardView({
               Financial Cost Analytics & Provider Unit Economics
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Live consumption breakdown of Google Speech-to-Text audio billing and Gemini 3.8 Flash LLM token usage.
+              Live consumption breakdown of Speech-to-Text audio billing and Gemini LLM token usage.
             </p>
           </div>
           <span className="text-[11px] text-slate-400 font-mono bg-slate-950 px-3 py-1 rounded-lg border border-slate-800">
@@ -508,7 +508,7 @@ export default function DashboardView({
           <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80 space-y-3">
             <div className="flex items-center justify-between font-bold text-slate-200 text-xs">
               <span className="flex items-center gap-2">
-                <Clock className="w-4 h-4 text-blue-400" /> Google Speech-to-Text
+                <Clock className="w-4 h-4 text-blue-400" /> Speech-to-Text Billing
               </span>
               <span className="text-emerald-400 font-mono text-sm">${(analytics?.estimatedSttCost || 0).toFixed(4)}</span>
             </div>
@@ -519,7 +519,7 @@ export default function DashboardView({
               </div>
               <div className="flex justify-between">
                 <span>Rate per Audio Min:</span>
-                <span className="text-slate-200">$0.016 / min</span>
+                <span className="text-slate-200">${(analytics?.sttCostPerMinute ?? 0.016).toFixed(3)} / min</span>
               </div>
               <div className="flex justify-between">
                 <span>Diarization & Phone Model:</span>
@@ -532,7 +532,7 @@ export default function DashboardView({
           <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80 space-y-3">
             <div className="flex items-center justify-between font-bold text-slate-200 text-xs">
               <span className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-purple-400" /> Gemini 3.8 Flash AI
+                <Sparkles className="w-4 h-4 text-purple-400" /> Gemini Flash AI
               </span>
               <span className="text-purple-400 font-mono text-sm">${(analytics?.estimatedGeminiCost || 0).toFixed(4)}</span>
             </div>
@@ -547,7 +547,9 @@ export default function DashboardView({
               </div>
               <div className="flex justify-between">
                 <span>Configured Rates:</span>
-                <span className="text-slate-200">$0.075 / 1M In, $0.30 / 1M Out</span>
+                <span className="text-slate-200">
+                  ${(analytics?.geminiInputCostPer1M ?? 0.075).toFixed(3)} / 1M In, ${(analytics?.geminiOutputCostPer1M ?? 0.3).toFixed(2)} / 1M Out
+                </span>
               </div>
             </div>
           </div>
@@ -571,7 +573,9 @@ export default function DashboardView({
               </div>
               <div className="flex justify-between">
                 <span>Est. Monthly Proj:</span>
-                <span className="text-slate-200">${((analytics?.totalEstimatedCost || 0) * 30 / Math.max(daysFilter, 1)).toFixed(2)}</span>
+                <span className="text-slate-200">
+                  ${(((analytics?.totalEstimatedCost || 0) * 30) / Math.max(daysFilter > 0 ? daysFilter : (analytics?.dailyActivity?.length || 30), 1)).toFixed(2)}
+                </span>
               </div>
             </div>
           </div>
@@ -694,7 +698,7 @@ export default function DashboardView({
                   <span className="w-2.5 h-2.5 rounded-full bg-rose-400" /> Disqualified / Rejected
                 </span>
                 <span className="font-mono text-rose-400 font-bold">
-                  {analytics?.qualityDistribution?.rejected ?? stats.failedJobs} ({analytics?.qualityDistribution?.rejectedPercent ?? 0}%)
+                  {analytics?.qualityDistribution?.rejected ?? 0} ({analytics?.qualityDistribution?.rejectedPercent ?? 0}%)
                 </span>
               </div>
               <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">

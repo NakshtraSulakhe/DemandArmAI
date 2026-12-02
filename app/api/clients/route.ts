@@ -22,8 +22,21 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const body = await req.json();
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
 
-    if (!body.name || !body.code || !body.globalPrompt) {
+    if (!code) {
+      return NextResponse.json(
+        { success: false, error: 'Unique client code is required.' },
+        { status: 400 }
+      );
+    }
+
+    const existing = dbStore.getClientByCode(code);
+    const effectiveName = typeof body.name === 'string' ? body.name.trim() : existing?.name || '';
+    const effectivePrompt =
+      body.globalPrompt !== undefined ? String(body.globalPrompt).trim() : existing?.globalPrompt?.trim() || '';
+
+    if (!effectiveName || !effectivePrompt) {
       return NextResponse.json(
         { success: false, error: 'Client name, unique client code, and global prompt are required.' },
         { status: 400 }
